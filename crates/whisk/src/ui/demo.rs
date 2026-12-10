@@ -9,7 +9,8 @@
 //!
 //! Knobs (environment variables, all optional):
 //! - `WHISK_DEMO_ROWS=N`     truncate or repeat the real list to exactly N rows
-//! - `WHISK_DEMO_THEME=dark|light`
+//! - `WHISK_DEMO_THEME=glass|auto|dark|light` (default glass)
+//! - `WHISK_DEMO_TONE=light|dark` force the tone regardless of the Windows app mode
 //! - `WHISK_DEMO_QUERY=text` start with this filter text
 //! - `WHISK_DEMO_SELECT=k`   initially selected row (default 1)
 //! - `WHISK_DEMO_LONG=1`     give row 2 a very long title (ellipsis check)
@@ -190,6 +191,7 @@ fn finish(d: &mut Demo) {
     }
     let perf = d.ui.perf().clone();
     d.note("show_us", format!("{:?}", perf.show_us));
+    d.note("show_stages_us_layout_pos_render_host_uncloak", format!("{:?}", perf.show_stages_us));
     d.note("redraw_count", perf.redraw_us.len());
     d.note("redraw_us_p50", percentile(&perf.redraw_us, 0.5));
     d.note("redraw_us_p95", percentile(&perf.redraw_us, 0.95));
@@ -498,7 +500,8 @@ pub fn run(cli: &crate::Cli) -> ExitCode {
     let theme = match env("WHISK_DEMO_THEME").as_deref() {
         Some("light") => Theme::Light,
         Some("dark") => Theme::Dark,
-        _ => Theme::Auto,
+        Some("auto") => Theme::Auto,
+        _ => Theme::Glass,
     };
 
 
@@ -556,6 +559,12 @@ pub fn run(cli: &crate::Cli) -> ExitCode {
         }
     };
     let create_us = t0.elapsed().as_micros();
+    let mut ui = ui;
+    match env("WHISK_DEMO_TONE").as_deref() {
+        Some("light") => ui.demo_force_tone(false),
+        Some("dark") => ui.demo_force_tone(true),
+        _ => {}
+    }
     let pb_after_create = private_bytes();
 
     // Icon worker: extraction is slow (process and file access), so it never

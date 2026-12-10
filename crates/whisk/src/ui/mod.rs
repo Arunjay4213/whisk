@@ -4,11 +4,11 @@
 //! the monitor, compute the layout, paint one frame into the software surface,
 //! then `SetWindowPos(SWP_SHOWWINDOW | SWP_NOACTIVATE)` while DWM-cloaked so the
 //! very first composed frame is the new one. The window never takes focus; the
-//! keyboard hook feeds it. Acrylic backdrop, rounded corners and shadow come from
-//! DWM attributes (`backdrop.rs`), the list is Direct2D + DirectWrite on a
+//! keyboard hook feeds it. The glass blur comes from the composition accent
+//! and the rounded corners from DWM (`backdrop.rs`), the list is Direct2D + DirectWrite on a
 //! software render target (`renderer.rs`), the live preview is a DWM thumbnail
-//! (`preview.rs`). Per-monitor-v2 DPI aware: every show uses the target
-//! monitor's DPI.
+//! on a rounded host window (`preview.rs`). Per-monitor-v2 DPI aware: every show
+//! uses the target monitor's DPI.
 //!
 //! Repaints are damage-based: a selection change repaints the two affected rows
 //! and the preview column, an icon arriving repaints its row.
@@ -38,14 +38,14 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetCursorPos, GetForegroundWindow, HWND_TOPMOST, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE,
-    KillTimer, SWP_NOREDRAW, SWP_NOZORDER, SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow,
+    DestroyWindow, GetCursorPos, GetForegroundWindow, HWND_TOPMOST, KillTimer, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetTimer, SetWindowPos, ShowWindow,
 };
 use windows::core::BOOL;
 
 use crate::icons::{IconBitmap, IconCache};
-use backdrop::Palette;
-use preview::Preview;
+use backdrop::{Material, Palette};
+use preview::{Host, HostState, Preview};
 use renderer::{PreviewContent, Renderer, Scene};
 use window::{FrameState, PaletteState, RendererSlot, Shared};
 
@@ -110,6 +110,9 @@ pub struct PerfStats {
     pub show_private_bytes: [usize; 3],
     /// Damaged area of the last redraw as a share of the window, 0..1.
     pub last_damage_fraction: f32,
+    /// Microseconds per stage of the last show: layout, SetWindowPos,
+    /// render (Direct2D + blit), preview host placement, uncloak.
+    pub show_stages_us: [u32; 5],
 }
 
 const PERF_KEEP: usize = 512;
@@ -137,6 +140,8 @@ pub struct SwitcherWindow {
     shared: Rc<Shared>,
     theme: Theme,
     palette: Palette,
+    /// Owned popup that carries the rounded live thumbnail.
+    host: Host,
     options: UiOptions,
     preview: Preview,
     visibility: Visibility,
@@ -176,8 +181,9 @@ impl SwitcherWindow {
     pub fn create(router: HWND, theme: Theme) -> windows::core::Result<Self> {
         let shared = Rc::new(Shared::new(router));
         let hwnd = window::create(&shared)?;
-        let palette = Palette::load(theme);
-        backdrop::apply(hwnd, &palette);
+        let palette = apply_look(hwnd, Palette::load(theme));
+        let mut host = Host::create(hwnd)?;
+        host.set_border(palette.preview_border);
         let mut freq = 0i64;
         // SAFETY: out-pointer to a live local.
         let _ = unsafe { QueryPerformanceFrequency(&mut freq) };
@@ -186,6 +192,7 @@ impl SwitcherWindow {
             shared,
             theme,
             palette,
+            host,
             options: UiOptions::default(),
             preview: Preview::Empty,
             visibility: Visibility::Hidden,
@@ -258,6 +265,7 @@ impl SwitcherWindow {
             work_area,
             scale,
             row_count: view.rows.len(),
+            size_rows: view.total,
             scroll: view.scroll,
             preview_source: self.preview.source_size(),
             metrics: self.options.metrics,
@@ -276,8 +284,8 @@ impl SwitcherWindow {
             self.shared.palette.set(PaletteState::Current);
             let p = Palette::load(self.theme);
             if p != self.palette {
-                self.palette = p;
-                backdrop::apply(self.hwnd, &self.palette);
+                self.palette = apply_look(self.hwnd, p);
+                self.host.set_border(self.palette.preview_border);
                 self.drawn = None;
             }
         }
@@ -286,7 +294,9 @@ impl SwitcherWindow {
     /// Paints `damage` of the scene onto the window and remembers what was drawn.
     fn render<I: IconLookup + ?Sized>(&mut self, view: &ViewModel, layout: &Layout, icons: &I, damage: &[Rect]) {
         let content = self.preview.content(layout.preview);
-        let scene = Scene { view, layout, palette: &self.palette, scale: self.scale, icons, preview: content };
+        // DWM clips the window (and the blur) to this radius; our edge follows it.
+        let panel_radius = renderer::m::PANEL_R * self.scale;
+        let scene = Scene { view, layout, palette: &self.palette, scale: self.scale, icons, preview: content, panel_radius };
         let mut slot = self.shared.renderer.borrow_mut();
         if matches!(*slot, RendererSlot::Cold) {
             match Renderer::new() {
@@ -342,25 +352,34 @@ impl SwitcherWindow {
         // SAFETY: cancelling our own cool-down timer (no-op if not armed).
         let _ = unsafe { KillTimer(Some(self.hwnd), window::TIMER_COOL_DOWN) };
         let layout = self.compute(view, wa, scale);
+        let t_layout = now_qpc();
         let win = layout.window;
         let full = [Rect::new(0, 0, win.w, win.h)];
-        self.preview.place(layout.preview);
         *self.shared.layout.borrow_mut() = layout.clone();
         window::park_pointer(&self.shared);
         // Cloaked while it is resized and painted, so DWM never composes a stale
         // or half-drawn frame; the first frame anyone sees is complete.
         self.set_cloak(true);
+        self.host.set_cloak(true);
         // SAFETY: our own window; plain value arguments.
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), win.x, win.y, win.w, win.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
+        let t_pos = now_qpc();
         self.perf.show_private_bytes[1] = private_bytes();
         self.render(view, &layout, icons, &full);
         self.perf.show_private_bytes[2] = private_bytes();
         // SAFETY: our own window. Everything was just drawn; no WM_PAINT needed.
         let _ = unsafe { ValidateRect(Some(self.hwnd), None) };
-        self.set_cloak(false);
+        let t_render = now_qpc();
         self.visibility = Visibility::Shown;
+        self.place_host(&layout);
+        let t_host = now_qpc();
+        self.set_cloak(false);
+        self.host.set_cloak(false);
+        let t_end = now_qpc();
+        let us = |a: i64, b: i64| ((b - a) as i128 * 1_000_000 / self.qpc_freq as i128) as u32;
+        self.perf.show_stages_us = [us(t0, t_layout), us(t_layout, t_pos), us(t_pos, t_render), us(t_render, t_host), us(t_host, t_end)];
         let us = self.us_since(t0);
         push_sample(&mut self.perf.show_us, us);
         self.perf.last_damage_fraction = 1.0;
@@ -387,10 +406,10 @@ impl SwitcherWindow {
                 let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), win.x, win.y, win.w, win.h, SWP_NOACTIVATE);
             }
         }
-        self.preview.place(layout.preview);
         *self.shared.layout.borrow_mut() = layout.clone();
         let tr = now_qpc();
         self.render(view, &layout, icons, &damage);
+        self.place_host(&layout);
         let rus = self.us_since(tr);
         push_sample(&mut self.perf.render_us, rus);
         self.perf.last_damage_rects = damage.len();
@@ -443,18 +462,17 @@ impl SwitcherWindow {
         let content = self.preview.content(layout.preview);
         if old_sel != new_sel || d.preview != content || d.layout.preview != layout.preview || d.sel_icon != sel_icon {
             match (d.preview, content) {
-                // Live to live: the thumbnail covers its own rectangle, so only the
-                // caption, the new frame ring and what the old frame left uncovered
-                // need pixels. This keeps a selection change to a few thin strips.
-                (PreviewContent::Live(a), PreviewContent::Live(b)) => {
-                    let s = self.scale;
-                    let area = layout.preview_area;
-                    out.push(Rect::new(area.x, area.y, area.w, (layout::dip::CAPTION_H * s).round() as i32));
-                    let ring = (6.0 * s).ceil() as i32;
-                    if a != b {
-                        out.extend(subtract(grow(b, ring), b));
-                        out.extend(subtract(grow(a, ring), b));
-                    }
+                // Live to live with the same card: only the caption changes (the
+                // thumbnail sits in its own window above us).
+                (PreviewContent::Live(_), PreviewContent::Live(_)) if d.layout.card == layout.card => {
+                    out.push(layout.caption);
+                }
+                // Live to live with a different aspect: the card moved; repaint
+                // the old and the new card, which cover the caption and shadow.
+                (PreviewContent::Live(_), PreviewContent::Live(_)) => {
+                    let ring = (6.0 * self.scale).ceil() as i32;
+                    out.push(clamp_to(grow(d.layout.card, ring), layout.preview_area));
+                    out.push(clamp_to(grow(layout.card, ring), layout.preview_area));
                 }
                 _ => out.push(layout.preview_area),
             }
@@ -462,34 +480,55 @@ impl SwitcherWindow {
         merge_stacked(out)
     }
 
-    /// Hides the window and gives back its pixel memory: the window is shrunk to
-    /// 1x1 while hidden so the redirection surface Windows keeps for it (about
-    /// 4 bytes per pixel of the switcher, ~5 MB at 1620x783) is released.
-    /// `show` sets the real size again before painting.
+    /// Hides the window. The renderer (render target, band buffer, icon
+    /// bitmaps) and the window's size stay as they are for
+    /// [`window::RENDERER_KEEP_MS`], so an Alt+Tab inside that time repaints
+    /// without recreating anything; the cool-down timer then releases Direct2D
+    /// and shrinks the window to 1x1 (see `window.rs`).
     pub fn hide(&mut self) {
+        self.host.set(HostState::Hidden);
         // SAFETY: our own window; plain value arguments.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
-            let _ = SetWindowPos(self.hwnd, None, 0, 0, 1, 1, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOREDRAW);
         }
         self.visibility = Visibility::Hidden;
         self.drawn = None;
-        if let RendererSlot::Warm(r) = &mut *self.shared.renderer.borrow_mut() {
-            r.trim();
-        }
         // SAFETY: arming a one-shot timer on our own window.
         unsafe { SetTimer(Some(self.hwnd), window::TIMER_COOL_DOWN, window::RENDERER_KEEP_MS, None) };
     }
 
+    /// Shows the rounded preview host over the thumbnail rectangle, or hides it.
+    fn place_host(&mut self, layout: &Layout) {
+        let want = match (&self.preview, layout.preview, self.visibility) {
+            (Preview::Live(_), Some(t), Visibility::Shown) if t.w > 0 && t.h > 0 => {
+                HostState::Shown(Rect::new(layout.window.x + t.x, layout.window.y + t.y, t.w, t.h))
+            }
+            _ => HostState::Hidden,
+        };
+        self.preview.place(layout.preview);
+        self.host.set(want);
+    }
+
+
     /// Points the live DWM thumbnail at `target`, or removes it.
     pub fn set_preview(&mut self, target: Option<WindowId>) {
-        self.preview.set(self.hwnd, target);
+        self.preview.set(self.host.hwnd(), target);
         if self.visibility == Visibility::Shown {
-            // Place it now; the Redraw that follows repaints the frame around it.
-            let area = self.shared.layout.borrow().preview_area;
-            let dest = self.preview.source_size().map(|s| layout::aspect_fit(s, layout::preview_box(area, self.scale)));
-            self.preview.place(dest);
+            // Place it now; the Redraw that follows repaints the card around it.
+            let mut l = self.shared.layout.borrow().clone();
+            let placed = layout::place_preview(l.preview_area, self.scale, self.preview.source_size());
+            l.preview = placed.thumb;
+            self.place_host(&l);
         }
+    }
+
+    /// Demo harness only: shows the given tone (light or dark) regardless of the
+    /// Windows app mode, to check both glass tints on one machine.
+    pub fn demo_force_tone(&mut self, dark: bool) {
+        let p = self.palette;
+        self.palette = apply_look(self.hwnd, Palette::build(dark, p.material, p.accents));
+        self.host.set_border(self.palette.preview_border);
+        self.drawn = None;
     }
 
     /// Theme or system colours changed.
@@ -521,31 +560,24 @@ fn grow(r: Rect, by: i32) -> Rect {
     Rect::new(r.x - by, r.y - by, r.w + 2 * by, r.h + 2 * by)
 }
 
-/// `a` minus `b`, as up to four rectangles.
-fn subtract(a: Rect, b: Rect) -> Vec<Rect> {
-    if !renderer::intersects(a, b) {
-        return vec![a];
+fn clamp_to(r: Rect, to: Rect) -> Rect {
+    let (x, y) = (r.x.max(to.x), r.y.max(to.y));
+    Rect::new(x, y, (r.right().min(to.right()) - x).max(0), (r.bottom().min(to.bottom()) - y).max(0))
+}
+
+/// Applies the material to the window; if glass could not be enabled,
+/// returns the solid palette for the same tone instead.
+fn apply_look(hwnd: HWND, palette: Palette) -> Palette {
+    match backdrop::apply(hwnd, &palette) {
+        Material::Solid if palette.material == Material::Glass => palette.with_material(Material::Solid),
+        _ => palette,
     }
-    let mut out = Vec::with_capacity(4);
-    if b.y > a.y {
-        out.push(Rect::new(a.x, a.y, a.w, b.y - a.y));
-    }
-    if b.bottom() < a.bottom() {
-        out.push(Rect::new(a.x, b.bottom(), a.w, a.bottom() - b.bottom()));
-    }
-    let (top, bottom) = (a.y.max(b.y), a.bottom().min(b.bottom()));
-    if b.x > a.x {
-        out.push(Rect::new(a.x, top, b.x - a.x, bottom - top));
-    }
-    if b.right() < a.right() {
-        out.push(Rect::new(b.right(), top, a.right() - b.right(), bottom - top));
-    }
-    out
 }
 
 impl Drop for SwitcherWindow {
     fn drop(&mut self) {
         self.preview = Preview::Empty;
+        self.host.set(HostState::Hidden);
         // SAFETY: destroying our own window on its own thread.
         let _ = unsafe { DestroyWindow(self.hwnd) };
     }

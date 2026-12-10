@@ -202,10 +202,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         WM_ERASEBKGND => LRESULT(1),
         // Never take focus from the user's window: the keyboard hook feeds us.
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        // Draw as active so DWM keeps the acrylic backdrop instead of the
-        // inactive fallback colour (we are never the active window).
+        // Never draw an inactive caption state (we are never the active window).
         // SAFETY: forwarding with wParam forced to TRUE.
         WM_NCACTIVATE => unsafe { DefWindowProcW(hwnd, msg, WPARAM(1), lparam) },
+        // Battery saver turns acrylic off system-wide: re-check the material.
+        WM_POWERBROADCAST => {
+            sh.palette.set(PaletteState::Stale);
+            LRESULT(1)
+        }
         WM_MOUSEMOVE => {
             let (cx, cy) = cursor();
             if let Pointer::Parked { x, y } = sh.pointer.get()
@@ -269,6 +273,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             };
             if hidden && let Ok(mut slot) = sh.renderer.try_borrow_mut() {
                 *slot = RendererSlot::Cold;
+                // Give back the redirection surface too: the next show sets the
+                // real size again before painting (the window region survives).
+                // SAFETY: our own window; plain value arguments.
+                unsafe {
+                    let _ = SetWindowPos(hwnd, None, 0, 0, 1, 1, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOREDRAW);
+                }
             }
             LRESULT(0)
         }
