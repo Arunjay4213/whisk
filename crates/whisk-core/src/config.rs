@@ -1,4 +1,4 @@
-//! User configuration. Types FROZEN; owner: core.
+//! User configuration. Types FROZEN; owner: shell (core added `switcher_config`).
 //!
 //! Read from `%APPDATA%\Whisk\config.toml`. The file format is a flat TOML
 //! subset (`key = value` lines, `#` comments, strings, integers, booleans).
@@ -71,7 +71,7 @@ impl Default for Config {
         Config {
             show_delay_ms: 0,
             theme: Theme::Auto,
-            monitor: MonitorChoice::Cursor,
+            monitor: MonitorChoice::Foreground,
             list_width: 360,
             row_height: 44,
             max_rows: 12,
@@ -90,265 +90,304 @@ pub struct ConfigWarning {
     pub message: String,
 }
 
-/// Accepted ranges for the numeric keys (inclusive). Out-of-range values warn
-/// and keep the default.
-pub const SHOW_DELAY_RANGE: (u32, u32) = (0, 2000);
-pub const LIST_WIDTH_RANGE: (u32, u32) = (200, 1200);
-pub const ROW_HEIGHT_RANGE: (u32, u32) = (24, 120);
-pub const MAX_ROWS_RANGE: (u32, u32) = (1, 40);
-
-/// A parsed right-hand side.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Value {
-    Str(String),
-    Int(i64),
-    Bool(bool),
-}
-
-impl Value {
-    fn kind(&self) -> &'static str {
-        match self {
-            Value::Str(_) => "a string",
-            Value::Int(_) => "an integer",
-            Value::Bool(_) => "a boolean",
-        }
-    }
-}
-
-/// Every key Whisk understands, in file order.
-const KEYS: [&str; 9] =
-    ["show_delay_ms", "theme", "monitor", "list_width", "row_height", "max_rows", "animation", "close_key", "same_app_key"];
-
 /// Parses config text. Never fails; problems become warnings.
 ///
-/// Format: one `key = value` per line; `#` starts a comment (outside
-/// strings); values are `"strings"` (escapes `\" \\ \n \t \uXXXX`),
-/// `'literal strings'`, integers (decimal or `0x` hex, `_` separators allowed)
-/// or `true`/`false`. A `[section]` header is ignored with a warning. A
-/// repeated key warns and the later value wins. A leading UTF-8 BOM is
-/// skipped. Unknown keys, wrong types and out-of-range values warn and keep
-/// the default.
+/// Same as [`parse_onto`] with [`Config::default`] as the fallback.
 pub fn parse(text: &str) -> (Config, Vec<ConfigWarning>) {
+    parse_onto(text, &Config::default())
+}
+
+/// Parses config text for a reload.
+///
+/// The file is the whole truth: a key that is absent gets its default.
+/// A key whose value is invalid keeps its value from `last_good` instead, so a
+/// typo made while editing a running Whisk never silently resets a setting.
+/// `ConfigWarning::line` is 1-based; line 0 means the whole file.
+pub fn parse_onto(text: &str, last_good: &Config) -> (Config, Vec<ConfigWarning>) {
     let mut cfg = Config::default();
     let mut warnings = Vec::new();
-    let mut seen = [0usize; KEYS.len()];
+    let mut seen: [usize; KEYS.len()] = [0; KEYS.len()];
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    for (i, raw) in text.lines().enumerate() {
-        let line = i + 1;
+    for (idx, raw) in text.lines().enumerate() {
+        let line = idx + 1;
         let mut warn = |message: String| warnings.push(ConfigWarning { line, message });
-        let t = raw.trim();
-        if t.is_empty() || t.starts_with('#') {
+        let content = strip_comment(raw).trim();
+        if content.is_empty() {
             continue;
         }
-        if t.starts_with('[') {
-            warn(format!("sections are not supported, `{t}` ignored (keys are read as if it were absent)"));
+        if content.starts_with('[') {
+            warn(format!("sections like {content} are not used by Whisk; the line is ignored"));
             continue;
         }
-        let Some((k, v)) = t.split_once('=') else {
-            warn(format!("expected `key = value`, found `{t}`"));
-            continue;
-        };
-        let key = k.trim();
-        let Some(slot) = KEYS.iter().position(|&x| x == key) else {
-            warn(format!("unknown key `{key}`"));
+        let Some((key, value)) = content.split_once('=') else {
+            warn(format!("expected `key = value`, found `{content}`; the line is ignored"));
             continue;
         };
-        if seen[slot] != 0 {
-            warn(format!("`{key}` is also set on line {}; this later value is used", seen[slot]));
+        let (key, value) = (key.trim(), value.trim());
+        let Some(k) = KEYS.iter().position(|k| *k == key) else {
+            let hint = match suggest(key) {
+                Some(s) => format!(" (did you mean `{s}`?)"),
+                None => String::new(),
+            };
+            warn(format!("unknown setting `{key}`{hint}; the line is ignored"));
+            continue;
+        };
+        if seen[k] != 0 {
+            warn(format!("`{key}` is also set on line {}; this later line wins", seen[k]));
         }
-        seen[slot] = line;
-        match parse_value(v) {
-            Ok(value) => {
-                if let Err(message) = apply(&mut cfg, key, value) {
-                    warn(message);
-                }
-            }
-            Err(message) => warn(format!("`{key}`: {message}")),
+        seen[k] = line;
+        if let Err(problem) = apply(&mut cfg, key, value) {
+            copy_field(&mut cfg, last_good, key);
+            let kept = describe_field(last_good, key);
+            warn(format!("`{key}`: {problem}; keeping {kept}"));
         }
-    }
-    // Cross-key check: the same-app key must not shadow the close key.
-    if cfg.close_key == CloseKey::Q && cfg.same_app_key == SameAppKey::Vk(keyfilter::vk::KEY_Q) {
-        let line = seen[KEYS.iter().position(|&x| x == "same_app_key").unwrap_or(0)];
-        warnings.push(ConfigWarning { line, message: "`same_app_key` is Q, which is the close key; using the default (backtick)".into() });
-        cfg.same_app_key = SameAppKey::Backtick;
     }
     (cfg, warnings)
 }
 
-fn parse_value(v: &str) -> Result<Value, String> {
-    let v = v.trim_start();
-    let (value, rest) = if let Some(body) = v.strip_prefix('"') {
-        let mut out = String::new();
-        let mut chars = body.char_indices();
-        let end = loop {
-            let Some((i, c)) = chars.next() else { return Err("unterminated string".into()) };
-            match c {
-                '"' => break i + 1,
-                '\\' => match chars.next() {
-                    Some((_, '"')) => out.push('"'),
-                    Some((_, '\\')) => out.push('\\'),
-                    Some((_, 'n')) => out.push('\n'),
-                    Some((_, 't')) => out.push('\t'),
-                    Some((_, 'u')) => {
-                        let hex: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
-                        let c = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32);
-                        out.push(c.ok_or_else(|| format!("bad escape `\\u{hex}`"))?);
-                    }
-                    Some((_, c)) => return Err(format!("unknown escape `\\{c}`")),
-                    None => return Err("unterminated string".into()),
-                },
-                c => out.push(c),
-            }
-        };
-        (Value::Str(out), &body[end..])
-    } else if let Some(body) = v.strip_prefix('\'') {
-        let Some(end) = body.find('\'') else { return Err("unterminated string".into()) };
-        (Value::Str(body[..end].to_string()), &body[end + 1..])
-    } else {
-        let bare = v.split('#').next().unwrap_or("").trim();
-        let value = match bare {
-            "" => return Err("missing value".into()),
-            "true" => Value::Bool(true),
-            "false" => Value::Bool(false),
-            _ => Value::Int(parse_int(bare).ok_or_else(|| format!("`{bare}` is not a string, integer or boolean (strings need quotes)"))?),
-        };
-        (value, "")
-    };
-    let rest = rest.trim();
-    if !rest.is_empty() && !rest.starts_with('#') {
-        return Err(format!("unexpected `{rest}` after the value"));
+/// Every accepted key, in file order.
+pub const KEYS: [&str; 9] = [
+    "show_delay_ms",
+    "theme",
+    "monitor",
+    "list_width",
+    "row_height",
+    "max_rows",
+    "animation",
+    "close_key",
+    "same_app_key",
+];
+
+/// Inclusive ranges for the numeric settings.
+pub const SHOW_DELAY_RANGE: (u32, u32) = (0, 2000);
+pub const LIST_WIDTH_RANGE: (u32, u32) = (200, 1000);
+pub const ROW_HEIGHT_RANGE: (u32, u32) = (28, 96);
+pub const MAX_ROWS_RANGE: (u32, u32) = (3, 40);
+
+/// Removes a trailing `# comment` that is not inside a quoted string.
+fn strip_comment(line: &str) -> &str {
+    let mut in_string: Option<char> = None;
+    for (i, c) in line.char_indices() {
+        match (in_string, c) {
+            (None, '#') => return &line[..i],
+            (None, '"' | '\'') => in_string = Some(c),
+            (Some(q), c) if c == q => in_string = None,
+            _ => {}
+        }
     }
-    Ok(value)
+    line
 }
 
-fn parse_int(s: &str) -> Option<i64> {
-    let (neg, s) = match s.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, s.strip_prefix('+').unwrap_or(s)),
-    };
-    if s.starts_with('_') || s.ends_with('_') {
-        return None;
-    }
-    let digits: String = s.chars().filter(|&c| c != '_').collect();
-    let n = match digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
-        Some(h) => i64::from_str_radix(h, 16).ok()?,
-        None if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => digits.parse().ok()?,
-        None => return None,
-    };
-    Some(if neg { -n } else { n })
+/// Closest known key within edit distance 2.
+fn suggest(key: &str) -> Option<&'static str> {
+    let key = key.to_ascii_lowercase();
+    KEYS.iter().map(|k| (edit_distance(&key, k), *k)).filter(|(d, _)| *d <= 2).min_by_key(|(d, _)| *d).map(|(_, k)| k)
 }
 
-fn apply(cfg: &mut Config, key: &str, value: Value) -> Result<(), String> {
-    let wrong = |want: &str, v: &Value| format!("`{key}` must be {want}, found {}", v.kind());
-    let ranged = |v: &Value, (lo, hi): (u32, u32)| -> Result<u32, String> {
-        match v {
-            Value::Int(n) if (lo as i64..=hi as i64).contains(n) => Ok(*n as u32),
-            Value::Int(n) => Err(format!("`{key}` = {n} is out of range {lo}..={hi}; using the default")),
-            other => Err(wrong("an integer", other)),
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let sub = prev[j] + usize::from(ca != *cb);
+            cur[j + 1] = sub.min(prev[j + 1] + 1).min(cur[j] + 1);
         }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// A word value: `"dark"`, `'dark'` or bare `dark`, lowercased.
+fn word(value: &str) -> Result<String, String> {
+    let inner = match value.as_bytes() {
+        [b'"', .., b'"'] | [b'\'', .., b'\''] if value.len() >= 2 => &value[1..value.len() - 1],
+        _ if value.contains(['"', '\'']) => return Err(format!("unbalanced quotes in {value}")),
+        _ => value,
     };
-    let choice = |v: &Value, options: &[&str]| -> Result<usize, String> {
-        match v {
-            Value::Str(s) => {
-                let s = s.trim().to_ascii_lowercase();
-                options.iter().position(|o| *o == s).ok_or_else(|| {
-                    format!("`{key}` must be one of {}, found \"{s}\"", options.iter().map(|o| format!("\"{o}\"")).collect::<Vec<_>>().join(", "))
-                })
-            }
-            other => Err(wrong("a string", other)),
-        }
+    if inner.trim().is_empty() {
+        return Err("the value is empty".into());
+    }
+    Ok(inner.trim().to_ascii_lowercase())
+}
+
+fn integer(value: &str, (lo, hi): (u32, u32)) -> Result<u32, String> {
+    let digits: String = value.chars().filter(|c| *c != '_').collect();
+    let n: u32 = digits.parse().map_err(|_| format!("`{value}` is not a whole number"))?;
+    if n < lo || n > hi {
+        return Err(format!("{n} is outside {lo}..={hi}"));
+    }
+    Ok(n)
+}
+
+fn boolean(value: &str) -> Result<bool, String> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("`{value}` is not true or false")),
+    }
+}
+
+fn choice<T: Copy>(value: &str, options: &[(&str, T)]) -> Result<T, String> {
+    let w = word(value)?;
+    options.iter().find(|(name, _)| *name == w).map(|(_, v)| *v).ok_or_else(|| {
+        let names: Vec<String> = options.iter().map(|(n, _)| format!("\"{n}\"")).collect();
+        format!("`{w}` is not one of {}", names.join(", "))
+    })
+}
+
+/// Keys that cannot cycle same-app windows because the switcher or the OS needs them.
+fn reserved_vk(v: u16) -> bool {
+    use keyfilter::vk;
+    matches!(
+        v,
+        vk::BACK | vk::TAB | vk::RETURN | vk::ESCAPE | vk::SPACE | vk::DELETE | vk::SHIFT | vk::CONTROL | vk::MENU
+            | vk::LWIN | vk::RWIN | vk::LSHIFT..=vk::RMENU | vk::END..=vk::DOWN
+    )
+}
+
+fn same_app(value: &str) -> Result<SameAppKey, String> {
+    let w = word(value)?;
+    if w == "backtick" {
+        return Ok(SameAppKey::Backtick);
+    }
+    let Some(hex) = w.strip_prefix("vk:") else {
+        return Err(format!("`{w}` is not \"backtick\" or \"vk:0xNN\""));
     };
+    let hex = hex.strip_prefix("0x").ok_or_else(|| format!("`{w}`: write the key code as hex, like \"vk:0xC0\""))?;
+    let v = u16::from_str_radix(hex, 16).map_err(|_| format!("`{w}` is not a hex key code"))?;
+    if !(0x01..=0xFE).contains(&v) {
+        return Err(format!("0x{v:02X} is not a virtual-key code (0x01..=0xFE)"));
+    }
+    if reserved_vk(v) {
+        return Err(format!("0x{v:02X} is a modifier or a key the switcher already uses"));
+    }
+    Ok(SameAppKey::Vk(v))
+}
+
+fn apply(cfg: &mut Config, key: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("the value is missing".into());
+    }
     match key {
-        "show_delay_ms" => cfg.show_delay_ms = ranged(&value, SHOW_DELAY_RANGE)?,
-        "list_width" => cfg.list_width = ranged(&value, LIST_WIDTH_RANGE)?,
-        "row_height" => cfg.row_height = ranged(&value, ROW_HEIGHT_RANGE)?,
-        "max_rows" => cfg.max_rows = ranged(&value, MAX_ROWS_RANGE)?,
-        "animation" => match value {
-            Value::Bool(b) => cfg.animation = b,
-            other => return Err(wrong("true or false", &other)),
-        },
-        "theme" => cfg.theme = [Theme::Auto, Theme::Dark, Theme::Light][choice(&value, &["auto", "dark", "light"])?],
+        "show_delay_ms" => cfg.show_delay_ms = integer(value, SHOW_DELAY_RANGE)?,
+        "theme" => cfg.theme = choice(value, &[("auto", Theme::Auto), ("dark", Theme::Dark), ("light", Theme::Light)])?,
         "monitor" => {
-            cfg.monitor =
-                [MonitorChoice::Cursor, MonitorChoice::Foreground, MonitorChoice::Primary][choice(&value, &["cursor", "foreground", "primary"])?]
+            cfg.monitor = choice(
+                value,
+                &[
+                    ("cursor", MonitorChoice::Cursor),
+                    ("foreground", MonitorChoice::Foreground),
+                    ("primary", MonitorChoice::Primary),
+                ],
+            )?
         }
-        "close_key" => cfg.close_key = [CloseKey::Q, CloseKey::DeleteOnly][choice(&value, &["q", "delete"])?],
-        "same_app_key" => cfg.same_app_key = parse_same_app_key(key, &value)?,
-        _ => return Err(format!("unknown key `{key}`")),
+        "list_width" => cfg.list_width = integer(value, LIST_WIDTH_RANGE)?,
+        "row_height" => cfg.row_height = integer(value, ROW_HEIGHT_RANGE)?,
+        "max_rows" => cfg.max_rows = integer(value, MAX_ROWS_RANGE)?,
+        "animation" => cfg.animation = boolean(value)?,
+        "close_key" => cfg.close_key = choice(value, &[("q", CloseKey::Q), ("delete", CloseKey::DeleteOnly)])?,
+        "same_app_key" => cfg.same_app_key = same_app(value)?,
+        _ => unreachable!("apply is only called with keys from KEYS"),
     }
     Ok(())
 }
 
-/// Keys that already have a meaning in a session (or are modifiers) and so
-/// cannot be the same-app key.
-fn is_reserved_vk(v: u16) -> bool {
-    use keyfilter::vk::*;
-    matches!(
-        v,
-        BACK | TAB | RETURN | SHIFT | CONTROL | MENU | ESCAPE | SPACE | END | HOME | LEFT | UP | RIGHT | DOWN | DELETE
-            | LWIN | RWIN | LSHIFT | RSHIFT | LCONTROL | RCONTROL | LMENU | RMENU
-    )
+fn copy_field(cfg: &mut Config, from: &Config, key: &str) {
+    match key {
+        "show_delay_ms" => cfg.show_delay_ms = from.show_delay_ms,
+        "theme" => cfg.theme = from.theme,
+        "monitor" => cfg.monitor = from.monitor,
+        "list_width" => cfg.list_width = from.list_width,
+        "row_height" => cfg.row_height = from.row_height,
+        "max_rows" => cfg.max_rows = from.max_rows,
+        "animation" => cfg.animation = from.animation,
+        "close_key" => cfg.close_key = from.close_key,
+        "same_app_key" => cfg.same_app_key = from.same_app_key,
+        _ => unreachable!("copy_field is only called with keys from KEYS"),
+    }
 }
 
-fn parse_same_app_key(key: &str, value: &Value) -> Result<SameAppKey, String> {
-    let Value::Str(s) = value else { return Err(format!("`{key}` must be a string, found {}", value.kind())) };
-    let s = s.trim().to_ascii_lowercase();
-    if s == "backtick" {
-        return Ok(SameAppKey::Backtick);
+/// The value of `key` written the way the config file spells it.
+pub fn describe_field(cfg: &Config, key: &str) -> String {
+    match key {
+        "show_delay_ms" => cfg.show_delay_ms.to_string(),
+        "theme" => match cfg.theme {
+            Theme::Auto => "\"auto\"",
+            Theme::Dark => "\"dark\"",
+            Theme::Light => "\"light\"",
+        }
+        .into(),
+        "monitor" => match cfg.monitor {
+            MonitorChoice::Cursor => "\"cursor\"",
+            MonitorChoice::Foreground => "\"foreground\"",
+            MonitorChoice::Primary => "\"primary\"",
+        }
+        .into(),
+        "list_width" => cfg.list_width.to_string(),
+        "row_height" => cfg.row_height.to_string(),
+        "max_rows" => cfg.max_rows.to_string(),
+        "animation" => cfg.animation.to_string(),
+        "close_key" => match cfg.close_key {
+            CloseKey::Q => "\"q\"",
+            CloseKey::DeleteOnly => "\"delete\"",
+        }
+        .into(),
+        "same_app_key" => match cfg.same_app_key {
+            SameAppKey::Backtick => "\"backtick\"".into(),
+            SameAppKey::Vk(v) => format!("\"vk:0x{v:02X}\""),
+        },
+        _ => String::from("?"),
     }
-    let bad = || format!("`{key}` must be \"backtick\" or \"vk:0xNN\" (a virtual-key code), found \"{s}\"");
-    let code = s.strip_prefix("vk:").ok_or_else(bad)?;
-    let n = parse_int(code.trim()).ok_or_else(bad)?;
-    if !(1..=0xFE).contains(&n) {
-        return Err(format!("`{key}`: virtual-key code {n:#x} is out of range 0x01..=0xFE"));
-    }
-    let v = n as u16;
-    if is_reserved_vk(v) {
-        return Err(format!("`{key}`: virtual-key code {v:#04x} is a modifier or switcher key; using the default"));
-    }
-    Ok(if v == keyfilter::vk::OEM_3 { SameAppKey::Backtick } else { SameAppKey::Vk(v) })
 }
 
-/// The commented default file written on first run. Every setting is
-/// commented out so future default changes reach users who never edited it.
+/// The commented default file written on first run.
+///
+/// Every setting is present but commented out, so a future Whisk can change a
+/// default and users who never touched it get the new one.
 pub fn default_file_text() -> &'static str {
     DEFAULT_FILE
 }
 
-const DEFAULT_FILE: &str = r##"# Whisk configuration.
-# Remove the leading "# " from a line to change that setting.
-# Whisk reloads this file when it changes. Mistakes are reported in the log
-# and the setting keeps its default; Whisk never refuses to start.
+const DEFAULT_FILE: &str = r##"# Whisk configuration
+#
+# Whisk reloads this file as soon as you save it; no restart needed.
+# Every setting below shows its default. Remove the leading "# " to change one.
+# A mistake never stops Whisk: the bad line is reported in a tray notification
+# and that setting keeps its previous value.
 
-# Milliseconds between Alt+Tab and the switcher appearing (0 to 2000).
+# Delay in milliseconds between pressing Alt+Tab and the switcher appearing.
 # A quick Alt+Tab tap inside the delay still switches to the previous window.
+# 0 shows it at once. Range 0..=2000.
 # show_delay_ms = 0
 
-# "auto" follows the Windows app theme; or "dark" / "light".
+# Colours: "auto" follows the Windows app mode, or "dark" or "light".
 # theme = "auto"
 
-# Where the switcher appears: "cursor" (monitor with the mouse),
+# Where the switcher appears: "cursor" (monitor under the mouse),
 # "foreground" (monitor of the active window) or "primary".
-# monitor = "cursor"
+# monitor = "foreground"
 
-# Width of the window list in DIPs (200 to 1200).
+# Width of the window list in pixels at 100% scale. Range 200..=1000.
 # list_width = 360
 
-# Height of one row in DIPs (24 to 120).
+# Height of one row in the list, in pixels at 100% scale. Range 28..=96.
 # row_height = 44
 
-# Rows shown before the list scrolls (1 to 40).
+# Rows shown before the list scrolls. Range 3..=40.
 # max_rows = 12
 
-# Fade and slide animations.
+# Fade and slide animations: true or false.
 # animation = true
 
-# Extra key that closes the selected window ("q"), or "delete" so only the
-# Delete key closes and Q can be typed into the filter.
+# Key that closes the selected window while the switcher is open.
+# Delete always closes. "q" also closes with Q (so Q cannot be typed into the
+# search); "delete" leaves Q free for typing.
 # close_key = "q"
 
-# Key that jumps to the next window of the same app: "backtick", or a
-# virtual-key code such as "vk:0xDC" for keyboard layouts without backtick.
+# Key that steps through windows of the selected app.
+# "backtick" is the key above Tab on a US keyboard. For other layouts give a
+# Windows virtual-key code, for example "vk:0xDC".
 # same_app_key = "backtick"
 "##;
 
@@ -376,133 +415,155 @@ impl Config {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn warn_lines(w: &[ConfigWarning]) -> Vec<usize> {
-        w.iter().map(|w| w.line).collect()
+    fn uncommented_defaults() -> String {
+        default_file_text()
+            .lines()
+            .map(|l| match l.strip_prefix("# ") {
+                Some(rest) if rest.split_once(" = ").is_some_and(|(k, _)| KEYS.contains(&k)) => rest,
+                _ => l,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
-    fn empty_and_default_file_give_defaults_without_warnings() {
-        assert_eq!(parse(""), (Config::default(), vec![]));
+    fn default_file_parses_to_defaults_without_warnings() {
         assert_eq!(parse(default_file_text()), (Config::default(), vec![]));
     }
 
     #[test]
-    fn documented_defaults_are_valid_and_match() {
-        // Uncomment every setting in the default file: same config, no warnings.
-        let uncommented: String = default_file_text()
-            .lines()
-            .map(|l| match l.strip_prefix("# ") {
-                Some(rest) if rest.contains(" = ") && KEYS.iter().any(|k| rest.starts_with(k)) => rest.to_string(),
-                _ => l.to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let (cfg, w) = parse(&uncommented);
-        assert_eq!(w, vec![]);
-        assert_eq!(cfg, Config::default());
-        assert_eq!(uncommented.lines().filter(|l| l.contains(" = ") && !l.starts_with('#')).count(), KEYS.len());
+    fn default_file_documents_every_key_with_its_default() {
+        let text = uncommented_defaults();
+        for k in KEYS {
+            assert!(text.lines().any(|l| l.starts_with(&format!("{k} = "))), "{k} missing from default file");
+        }
+        assert_eq!(parse(&text), (Config::default(), vec![]));
     }
 
     #[test]
-    fn all_keys_parse() {
-        let text = "\u{feff}show_delay_ms = 150\ntheme = \"Light\"  # comment\nmonitor = 'primary'\nlist_width = 400\nrow_height = 0x30\nmax_rows = 1_0\nanimation = false\nclose_key = \"delete\"\nsame_app_key = \"vk:0xDC\"\n";
-        let (c, w) = parse(text);
+    fn empty_and_comment_only_text_gives_defaults() {
+        assert_eq!(parse(""), (Config::default(), vec![]));
+        assert_eq!(parse("\n  # hi\n\t\n"), (Config::default(), vec![]));
+    }
+
+    #[test]
+    fn every_key_parses() {
+        let text = "show_delay_ms = 150\ntheme = \"light\"\nmonitor = 'primary'\nlist_width = 1_000\n\
+                    row_height = 28\nmax_rows = 40\nanimation = false\nclose_key = \"delete\"\nsame_app_key = \"vk:0xDC\"\n";
+        let (cfg, w) = parse(text);
         assert_eq!(w, vec![]);
         assert_eq!(
-            c,
+            cfg,
             Config {
                 show_delay_ms: 150,
                 theme: Theme::Light,
                 monitor: MonitorChoice::Primary,
-                list_width: 400,
-                row_height: 48,
-                max_rows: 10,
+                list_width: 1000,
+                row_height: 28,
+                max_rows: 40,
                 animation: false,
                 close_key: CloseKey::DeleteOnly,
                 same_app_key: SameAppKey::Vk(0xDC),
             }
         );
-        assert_eq!(c.key_filter_config().close_vk, None);
-        assert_eq!(c.key_filter_config().same_app_vk, 0xDC);
-        assert_eq!(c.switcher_config().show_delay_ms, 150);
-        assert_eq!(c.layout_metrics().row_height, 48);
     }
 
     #[test]
-    fn bad_entries_warn_and_keep_defaults() {
-        let text = "\
-nonsense
-unknown = 1
-show_delay_ms = 99999
-show_delay_ms = -1
-theme = 5
-theme = \"purple\"
-animation = \"yes\"
-list_width = abc
-row_height =
-max_rows = \"12\"
-close_key = \"x
-same_app_key = \"vk:0x09\"
-same_app_key = \"vk:0x1FF\"
-same_app_key = \"tab\"
-monitor = \"cursor\" trailing
-[whisk]
-";
-        let (c, w) = parse(text);
-        assert_eq!(c, Config::default());
-        assert_eq!(warn_lines(&w), (1..=16).flat_map(|l| if l == 4 || l == 6 || l == 13 || l == 14 { vec![l, l] } else { vec![l] }).collect::<Vec<_>>(), "{w:#?}");
+    fn values_are_lenient_about_case_quotes_spacing_crlf_and_bom() {
+        let (cfg, w) = parse("\u{feff}theme=DARK\r\n  monitor   =   \"Foreground\"   # trailing\r\nsame_app_key = \"BACKTICK\"");
+        assert_eq!(w, vec![]);
+        assert_eq!(cfg.theme, Theme::Dark);
+        assert_eq!(cfg.monitor, MonitorChoice::Foreground);
+        assert_eq!(cfg.same_app_key, SameAppKey::Backtick);
     }
 
     #[test]
-    fn duplicate_key_later_wins() {
-        let (c, w) = parse("max_rows = 5\nmax_rows = 7\n");
-        assert_eq!(c.max_rows, 7);
-        assert_eq!(warn_lines(&w), vec![2]);
-        assert!(w[0].message.contains("line 1"));
+    fn hash_inside_a_string_is_not_a_comment() {
+        let (_, w) = parse("theme = \"da#rk\"");
+        assert_eq!(w.len(), 1);
+        assert!(w[0].message.contains("da#rk"), "{}", w[0].message);
     }
 
     #[test]
-    fn strings_with_escapes_and_hash() {
-        assert_eq!(parse_value(" \"a#b\\\"c\\u0041\" # x"), Ok(Value::Str("a#b\"cA".into())));
-        assert_eq!(parse_value("'C:\\path#1'"), Ok(Value::Str("C:\\path#1".into())));
-        assert!(parse_value("\"\\q\"").is_err());
-        assert!(parse_value("\"\\u12\"").is_err());
-        assert_eq!(parse_value("-0x10"), Ok(Value::Int(-16)));
-        assert!(parse_value("1_").is_err());
-        assert!(parse_value("0x").is_err());
+    fn bad_value_keeps_default_and_warns_with_line() {
+        let (cfg, w) = parse("\n\nlist_width = 5000\n");
+        assert_eq!(cfg.list_width, 360);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].line, 3);
+        assert!(w[0].message.contains("outside 200..=1000"), "{}", w[0].message);
+        assert!(w[0].message.contains("keeping 360"), "{}", w[0].message);
     }
 
     #[test]
-    fn same_app_key_forms() {
-        assert_eq!(parse("same_app_key = \"vk:192\"").0.same_app_key, SameAppKey::Backtick);
-        assert_eq!(parse("same_app_key = \"VK:0xdc\"").0.same_app_key, SameAppKey::Vk(0xDC));
-        // Q collides with the default close key.
-        let (c, w) = parse("same_app_key = \"vk:0x51\"");
-        assert_eq!(c.same_app_key, SameAppKey::Backtick);
-        assert_eq!(warn_lines(&w), vec![1]);
-        // ...but is fine when Delete is the only close key.
-        let (c, w) = parse("close_key = \"delete\"\nsame_app_key = \"vk:0x51\"");
-        assert_eq!(c.same_app_key, SameAppKey::Vk(0x51));
-        assert!(w.is_empty());
+    fn bad_value_on_reload_keeps_last_good_but_absent_keys_reset() {
+        let last = Config { theme: Theme::Light, max_rows: 20, ..Config::default() };
+        let (cfg, w) = parse_onto("theme = \"purple\"\n", &last);
+        assert_eq!(cfg.theme, Theme::Light, "invalid value keeps last good");
+        assert_eq!(cfg.max_rows, 12, "absent key resets to its default");
+        assert_eq!(w.len(), 1);
+        assert!(w[0].message.contains("keeping \"light\""), "{}", w[0].message);
     }
 
     #[test]
-    fn never_panics_on_garbage() {
-        let samples = ["=", "==", "\"", "a=\"", "show_delay_ms=\"\\", "theme='", "x=\u{0}", "same_app_key=\"vk:\"", "max_rows = 99999999999999999999999", "\u{feff}\u{feff}", "list_width = 0x", "row_height = -"];
-        for s in samples {
-            let _ = parse(s);
+    fn unknown_key_suggests_close_match() {
+        let (cfg, w) = parse("thme = \"dark\"\nfoo = 1");
+        assert_eq!(cfg, Config::default());
+        assert_eq!(w.len(), 2);
+        assert!(w[0].message.contains("did you mean `theme`"), "{}", w[0].message);
+        assert!(!w[1].message.contains("did you mean"), "{}", w[1].message);
+    }
+
+    #[test]
+    fn malformed_lines_warn_and_are_ignored() {
+        let (cfg, w) = parse("[general]\njust words\ntheme =\nanimation = yes\nshow_delay_ms = -5\nclose_key = \"q");
+        assert_eq!(cfg, Config::default());
+        assert_eq!(w.iter().map(|w| w.line).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn duplicate_key_warns_and_last_wins() {
+        let (cfg, w) = parse("max_rows = 5\nmax_rows = 7");
+        assert_eq!(cfg.max_rows, 7);
+        assert_eq!(w.len(), 1);
+        assert!(w[0].message.contains("line 1"), "{}", w[0].message);
+    }
+
+    #[test]
+    fn same_app_key_rejects_bad_codes() {
+        for bad in ["\"vk:DC\"", "\"vk:0xZZ\"", "\"vk:0x00\"", "\"vk:0x1FF\"", "\"vk:0x09\"", "\"vk:0xA4\"", "\"tilde\""] {
+            let (cfg, w) = parse(&format!("same_app_key = {bad}"));
+            assert_eq!(cfg.same_app_key, SameAppKey::Backtick, "{bad}");
+            assert_eq!(w.len(), 1, "{bad}");
         }
-        // Every byte prefix of a valid file (on char boundaries).
-        let t = "theme = \"dark\" # ü\nsame_app_key = \"vk:0xDC\"\n";
-        for i in 0..=t.len() {
-            if t.is_char_boundary(i) {
-                let _ = parse(&t[..i]);
-            }
-        }
+    }
+
+    #[test]
+    fn config_maps_into_key_filter_and_layout() {
+        let (cfg, _) = parse("close_key = \"delete\"\nsame_app_key = \"vk:0xDC\"\nrow_height = 50");
+        let kf = cfg.key_filter_config();
+        assert_eq!(kf.close_vk, None);
+        assert_eq!(kf.same_app_vk, 0xDC);
+        assert_eq!(cfg.layout_metrics().row_height, 50);
+    }
+
+    #[test]
+    fn describe_field_round_trips_through_parse() {
+        let cfg = Config {
+            show_delay_ms: 80,
+            theme: Theme::Dark,
+            monitor: MonitorChoice::Foreground,
+            list_width: 420,
+            row_height: 50,
+            max_rows: 9,
+            animation: false,
+            close_key: CloseKey::DeleteOnly,
+            same_app_key: SameAppKey::Vk(0xDC),
+        };
+        let text: String = KEYS.iter().map(|k| format!("{k} = {}\n", describe_field(&cfg, k))).collect();
+        assert_eq!(parse(&text), (cfg, vec![]));
     }
 }
