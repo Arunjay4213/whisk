@@ -80,7 +80,7 @@ fn window(id: u64, app: u64) -> WindowInfo {
         app_name: app.into(),
         app_key: app.to_lowercase(),
         pid: id as u32,
-        minimized: id % 5 == 0,
+        minimized: id.is_multiple_of(5),
     }
 }
 
@@ -186,7 +186,7 @@ impl Sim {
                 let st = self.filter.state();
                 for d in [KeyDirection::Down, KeyDirection::Up] {
                     let m = self.filter.on_key(KeyEvent { vk: MENU_MASK_VK, direction: d, source: KeySource::OwnInjection });
-                    self.check(m.swallow == false && m.command.is_none(), "menu mask not passed cleanly");
+                    self.check(!m.swallow && m.command.is_none(), "menu mask not passed cleanly");
                 }
                 self.check(self.filter.state() == st, "menu mask changed state");
             }
