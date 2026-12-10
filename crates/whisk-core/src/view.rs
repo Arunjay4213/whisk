@@ -75,7 +75,7 @@ mod tests {
     fn row_text_drops_repeated_app_names() {
         assert_eq!(row_text("Claude", "Claude"), RowText::AppOnly);
         assert_eq!(row_text("", "Spotify"), RowText::AppOnly);
-        assert_eq!(row_text("Math 535 final prep - Brave", "Brave Browser"), RowText::TwoLines { title: "Math 535 final prep" });
+        assert_eq!(row_text("Quarterly report - Brave", "Brave Browser"), RowText::TwoLines { title: "Quarterly report" });
         assert_eq!(row_text("notes.txt - Notepad", "Notepad"), RowText::TwoLines { title: "notes.txt" });
         assert_eq!(row_text("Inbox - Outlook - Work", "Outlook"), RowText::TwoLines { title: "Inbox - Outlook - Work" });
         assert_eq!(row_text(" - Brave", "Brave"), RowText::TwoLines { title: " - Brave" });
