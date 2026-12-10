@@ -13,7 +13,7 @@
 //! // ... create the router window, switcher window, worker, hook ...
 //! let shell = shell::Shell::start(&cli.instance, router_hwnd, config, warnings)?;
 //! // router WndProc: shell::WM_WHISK_SHELL => match ShellEvent::from_wparam(wparam) { ... }
-//! // quit: drop(shell) before leaving the message loop's thread.
+//! // quit: shell.close_modal_ui(); PostQuitMessage(0); after the loop: drop(shell).
 //! ```
 
 pub mod autostart;
@@ -113,6 +113,13 @@ impl Shell {
     /// Shows a tray notification (also written to the log).
     pub fn notify(&self, kind: NoticeKind, title: &str, text: &str) {
         tray::notify(kind, title, text);
+    }
+
+    /// Closes the tray menu or About dialog if open. Call before `PostQuitMessage`
+    /// when quitting for a reason other than [`ShellEvent::ExitRequested`]
+    /// (for example `ctl quit`): a modal loop would otherwise swallow the quit.
+    pub fn close_modal_ui(&self) {
+        tray::close_modal_ui();
     }
 
     /// The hidden shell window (a valid owner for dialogs).

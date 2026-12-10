@@ -20,8 +20,9 @@ use whisk_core::config::{Config, ConfigWarning};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::UI::Controls::{
-    LIM_LARGE, LIM_SMALL, LoadIconMetric, TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDCBF_CLOSE_BUTTON,
-    TDF_ALLOW_DIALOG_CANCELLATION, TDF_USE_HICON_MAIN, TaskDialogIndirect,
+    LIM_LARGE, LIM_SMALL, LoadIconMetric, TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TASKDIALOGCONFIG,
+    TDCBF_CLOSE_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_USE_HICON_MAIN, TDN_CREATED, TDN_DESTROYED,
+    TaskDialogIndirect,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIIF_WARNING,
@@ -119,6 +120,16 @@ enum NoticeAction {
     OpenLogFolder,
 }
 
+/// Whether the config file had problems on the last read. Shown in the
+/// tooltip and as the first menu item, because tray notifications can be
+/// turned off by the user (they are on the test laptop).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConfigHealth {
+    Clean,
+    /// First problem, already formatted for display, and the total count.
+    Problems { first: String, count: usize },
+}
+
 /// Why a reload happens (an explicit reload always confirms).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReloadCause {
@@ -139,6 +150,7 @@ struct State {
     /// Raw text of the last successfully read file (skips no-op reloads).
     config_text: Option<String>,
     reload: ReloadState,
+    config_health: ConfigHealth,
     modal: Modal,
     notice_action: NoticeAction,
     watcher: Option<Watcher>,
@@ -148,6 +160,9 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    /// The About dialog's window while it is open (set by its callback), so
+    /// `close_modal_ui` can close it.
+    static ABOUT_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
 
 /// Runs `f` on the state. `None` if the shell is not started or the state is
@@ -229,10 +244,14 @@ impl State {
     }
 
     fn tooltip(&self) -> String {
-        match (self.run, self.hook) {
-            (_, HookHealth::Lost) => "Whisk - keyboard hook lost".into(),
-            (RunState::Active, HookHealth::Live) => "Whisk - Alt+Tab".into(),
-            (RunState::Paused, HookHealth::Live) => "Whisk - paused".into(),
+        let base = match (self.run, self.hook) {
+            (_, HookHealth::Lost) => "Whisk - keyboard hook lost",
+            (RunState::Active, HookHealth::Live) => "Whisk - Alt+Tab",
+            (RunState::Paused, HookHealth::Live) => "Whisk - paused",
+        };
+        match self.config_health {
+            ConfigHealth::Clean => base.into(),
+            ConfigHealth::Problems { .. } => format!("{base}\nconfig.toml has a problem (see menu)"),
         }
     }
 
@@ -306,15 +325,19 @@ impl State {
         nid.uFlags = NIF_INFO;
         copy_wstr(&mut nid.szInfoTitle, title);
         copy_wstr(&mut nid.szInfo, text);
-        nid.dwInfoFlags = NIIF_RESPECT_QUIET_TIME
-            | match kind {
-                NoticeKind::Info => NIIF_INFO,
-                NoticeKind::Warning => NIIF_WARNING,
-                NoticeKind::Error => NIIF_ERROR,
-            };
+        // Plain information respects quiet time (focus assist, first hour after
+        // setup); problems the user must fix are always shown.
+        nid.dwInfoFlags = match kind {
+            NoticeKind::Info => NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
+            NoticeKind::Warning => NIIF_WARNING,
+            NoticeKind::Error => NIIF_ERROR,
+        };
         self.notice_action = action;
         // SAFETY: nid is fully initialised for the call.
-        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+        let shown = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool();
+        if !shown {
+            logging::log("notice: Shell_NotifyIcon(NIF_INFO) failed");
+        }
     }
 
     fn set_run(&mut self, run: RunState) {
@@ -325,12 +348,21 @@ impl State {
         }
     }
 
+    fn set_config_health(&mut self, health: ConfigHealth) {
+        if self.config_health != health {
+            self.config_health = health;
+            self.refresh_icon();
+        }
+    }
+
     fn warn_config(&mut self, warnings: &[ConfigWarning]) {
         for w in warnings {
             logging::log(&format!("config line {}: {}", w.line, w.message));
         }
         let Some(first) = warnings.first() else { return };
-        let mut text = if first.line == 0 { first.message.clone() } else { format!("Line {}: {}", first.line, first.message) };
+        let first_text = if first.line == 0 { first.message.clone() } else { format!("Line {}: {}", first.line, first.message) };
+        self.set_config_health(ConfigHealth::Problems { first: first_text.clone(), count: warnings.len() });
+        let mut text = first_text;
         if warnings.len() > 1 {
             text.push_str(&format!("\n(+{} more; click to open the file)", warnings.len() - 1));
         } else {
@@ -369,7 +401,10 @@ impl State {
                 }
                 if !warnings.is_empty() {
                     self.warn_config(&warnings);
-                } else if cause == ReloadCause::MenuReload {
+                    return;
+                }
+                self.set_config_health(ConfigHealth::Clean);
+                if cause == ReloadCause::MenuReload {
                     let text = if changed { "New settings are in use." } else { "No settings changed." };
                     self.notify(NoticeKind::Info, "Whisk config reloaded", text, NoticeAction::Nothing);
                 }
@@ -381,6 +416,7 @@ impl State {
 /// What the menu shows, captured before the modal loop.
 struct MenuSpec {
     run: RunState,
+    config_health: ConfigHealth,
     autostart: autostart::AutostartState,
 }
 
@@ -390,7 +426,7 @@ fn show_menu(hwnd: HWND, anchor: POINT) {
             return None;
         }
         s.modal = Modal::Menu;
-        Some(MenuSpec { run: s.run, autostart: autostart::state(&s.instance) })
+        Some(MenuSpec { run: s.run, config_health: s.config_health.clone(), autostart: autostart::state(&s.instance) })
     })
     .flatten() else {
         return;
@@ -455,6 +491,18 @@ fn track_menu(hwnd: HWND, anchor: POINT, spec: &MenuSpec) -> usize {
     // the window's own thread; every string is a static wide literal.
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return 0 };
+        if let ConfigHealth::Problems { first, count } = &spec.config_health {
+            let more = if *count > 1 { format!(" (+{} more)", count - 1) } else { String::new() };
+            let full = format!("Config problem: {first}{more}");
+            let mut label: String = full.chars().take(72).collect();
+            if label.len() < full.len() {
+                label.push_str("...");
+            }
+            let label = label.replace('&', "&&");
+            let label = wide(label);
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG, PCWSTR(label.as_ptr()));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
         let _ = AppendMenuW(menu, MF_STRING, CMD_PAUSE, pause_label);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG, w!("&Open config file"));
@@ -519,10 +567,40 @@ fn open_log_folder() {
     shell_open(&dir);
 }
 
+unsafe extern "system" fn about_callback(hwnd: HWND, msg: u32, _: WPARAM, _: LPARAM, _: isize) -> windows::core::HRESULT {
+    match TASKDIALOG_NOTIFICATIONS(msg as _) {
+        TDN_CREATED => ABOUT_HWND.with(|c| c.set(hwnd.0 as isize)),
+        TDN_DESTROYED => ABOUT_HWND.with(|c| c.set(0)),
+        _ => {}
+    }
+    windows::core::HRESULT(0)
+}
+
+/// Closes the tray menu or the About dialog if one is open. A modal loop
+/// that is still running when the app posts WM_QUIT would otherwise keep the
+/// UI thread inside it, so call this before leaving the message loop.
+pub(super) fn close_modal_ui() {
+    let modal = STATE.with(|c| c.try_borrow().ok().and_then(|s| s.as_ref().map(|s| s.modal)));
+    match modal {
+        Some(Modal::Menu) => {
+            // SAFETY: EndMenu ends the menu tracked by this thread; no-op otherwise.
+            let _ = unsafe { EndMenu() };
+        }
+        Some(Modal::About) => {
+            let raw = ABOUT_HWND.with(|c| c.get());
+            if raw != 0 {
+                // SAFETY: posting to our own dialog window; if it is gone the post fails.
+                let _ = unsafe { PostMessageW(Some(HWND(raw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+        }
+        Some(Modal::None) | None => {}
+    }
+}
+
 const BTN_CONFIG_FOLDER: i32 = 100;
 const BTN_LOG_FOLDER: i32 = 101;
 
-fn show_about(hwnd: HWND) {
+pub(super) fn show_about(hwnd: HWND) {
     let ok = with_state(|s| {
         if s.modal != Modal::None {
             return false;
@@ -561,6 +639,8 @@ fn show_about(hwnd: HWND) {
         pszContent: PCWSTR(content.as_ptr()),
         cButtons: buttons.len() as u32,
         pButtons: buttons.as_ptr(),
+        pfCallback: Some(about_callback),
+        nDefaultButton: IDCLOSE.0,
         ..Default::default()
     };
     cfg.Anonymous1.hMainIcon = icon;
@@ -732,6 +812,7 @@ pub(super) fn start(instance: &str, router: HWND, config: Config, startup_warnin
         config,
         config_text,
         reload: ReloadState::Idle,
+        config_health: ConfigHealth::Clean,
         modal: Modal::None,
         notice_action: NoticeAction::Nothing,
         watcher,
