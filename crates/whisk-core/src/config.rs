@@ -64,6 +64,9 @@ pub struct Config {
     pub row_height: u32,
     /// Rows shown before scrolling.
     pub max_rows: u32,
+    /// Overall size of the switcher (text, icons, rows, preview), percent.
+    /// Multiplies the monitor's DPI scale; 100 = the normal size.
+    pub size_percent: u32,
     /// Fade/slide animations.
     pub animation: bool,
     pub close_key: CloseKey,
@@ -79,6 +82,7 @@ impl Default for Config {
             list_width: 360,
             row_height: 44,
             max_rows: 12,
+            size_percent: 100,
             animation: true,
             close_key: CloseKey::Q,
             same_app_key: SameAppKey::Backtick,
@@ -150,13 +154,14 @@ pub fn parse_onto(text: &str, last_good: &Config) -> (Config, Vec<ConfigWarning>
 }
 
 /// Every accepted key, in file order.
-pub const KEYS: [&str; 9] = [
+pub const KEYS: [&str; 10] = [
     "show_delay_ms",
     "theme",
     "monitor",
     "list_width",
     "row_height",
     "max_rows",
+    "size_percent",
     "animation",
     "close_key",
     "same_app_key",
@@ -167,6 +172,7 @@ pub const SHOW_DELAY_RANGE: (u32, u32) = (0, 2000);
 pub const LIST_WIDTH_RANGE: (u32, u32) = (200, 1000);
 pub const ROW_HEIGHT_RANGE: (u32, u32) = (28, 96);
 pub const MAX_ROWS_RANGE: (u32, u32) = (3, 40);
+pub const SIZE_PERCENT_RANGE: (u32, u32) = (50, 200);
 
 /// Removes a trailing `# comment` that is not inside a quoted string.
 fn strip_comment(line: &str) -> &str {
@@ -289,6 +295,7 @@ fn apply(cfg: &mut Config, key: &str, value: &str) -> Result<(), String> {
         "list_width" => cfg.list_width = integer(value, LIST_WIDTH_RANGE)?,
         "row_height" => cfg.row_height = integer(value, ROW_HEIGHT_RANGE)?,
         "max_rows" => cfg.max_rows = integer(value, MAX_ROWS_RANGE)?,
+        "size_percent" => cfg.size_percent = integer(value, SIZE_PERCENT_RANGE)?,
         "animation" => cfg.animation = boolean(value)?,
         "close_key" => cfg.close_key = choice(value, &[("q", CloseKey::Q), ("delete", CloseKey::DeleteOnly)])?,
         "same_app_key" => cfg.same_app_key = same_app(value)?,
@@ -305,6 +312,7 @@ fn copy_field(cfg: &mut Config, from: &Config, key: &str) {
         "list_width" => cfg.list_width = from.list_width,
         "row_height" => cfg.row_height = from.row_height,
         "max_rows" => cfg.max_rows = from.max_rows,
+        "size_percent" => cfg.size_percent = from.size_percent,
         "animation" => cfg.animation = from.animation,
         "close_key" => cfg.close_key = from.close_key,
         "same_app_key" => cfg.same_app_key = from.same_app_key,
@@ -332,6 +340,7 @@ pub fn describe_field(cfg: &Config, key: &str) -> String {
         "list_width" => cfg.list_width.to_string(),
         "row_height" => cfg.row_height.to_string(),
         "max_rows" => cfg.max_rows.to_string(),
+        "size_percent" => cfg.size_percent.to_string(),
         "animation" => cfg.animation.to_string(),
         "close_key" => match cfg.close_key {
             CloseKey::Q => "\"q\"",
@@ -383,6 +392,10 @@ const DEFAULT_FILE: &str = r##"# Whisk configuration
 # Rows shown before the list scrolls. Range 3..=40.
 # max_rows = 12
 
+# Overall size of the switcher in percent: text, icons, rows and preview all
+# grow or shrink together. 100 is the normal size. Range 50..=200.
+# size_percent = 100
+
 # Fade and slide animations: true or false.
 # animation = true
 
@@ -414,6 +427,11 @@ impl Config {
 
     pub fn layout_metrics(&self) -> LayoutMetrics {
         LayoutMetrics { list_width: self.list_width, row_height: self.row_height, max_rows: self.max_rows }
+    }
+
+    /// Factor applied to the monitor's DPI scale (`size_percent` as a ratio).
+    pub fn size_factor(&self) -> f32 {
+        self.size_percent.clamp(SIZE_PERCENT_RANGE.0, SIZE_PERCENT_RANGE.1) as f32 / 100.0
     }
 
     pub fn switcher_config(&self) -> SwitcherConfig {
@@ -459,7 +477,7 @@ mod tests {
     #[test]
     fn every_key_parses() {
         let text = "show_delay_ms = 150\ntheme = \"light\"\nmonitor = 'primary'\nlist_width = 1_000\n\
-                    row_height = 28\nmax_rows = 40\nanimation = false\nclose_key = \"delete\"\nsame_app_key = \"vk:0xDC\"\n";
+                    row_height = 28\nmax_rows = 40\nsize_percent = 125\nanimation = false\nclose_key = \"delete\"\nsame_app_key = \"vk:0xDC\"\n";
         let (cfg, w) = parse(text);
         assert_eq!(w, vec![]);
         assert_eq!(
@@ -471,6 +489,7 @@ mod tests {
                 list_width: 1000,
                 row_height: 28,
                 max_rows: 40,
+                size_percent: 125,
                 animation: false,
                 close_key: CloseKey::DeleteOnly,
                 same_app_key: SameAppKey::Vk(0xDC),
@@ -565,6 +584,7 @@ mod tests {
             list_width: 420,
             row_height: 50,
             max_rows: 9,
+            size_percent: 115,
             animation: false,
             close_key: CloseKey::DeleteOnly,
             same_app_key: SameAppKey::Vk(0xDC),

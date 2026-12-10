@@ -73,18 +73,20 @@ pub fn icon_px_for_scale(scale: f32) -> u32 {
 pub struct UiOptions {
     pub monitor: MonitorChoice,
     pub metrics: LayoutMetrics,
+    /// Overall size factor from `size_percent`; multiplies the DPI scale.
+    pub size_factor: f32,
 }
 
 impl UiOptions {
     pub fn from_config(c: &Config) -> UiOptions {
-        UiOptions { monitor: c.monitor, metrics: c.layout_metrics() }
+        UiOptions { monitor: c.monitor, metrics: c.layout_metrics(), size_factor: c.size_factor() }
     }
 }
 
 impl Default for UiOptions {
     fn default() -> Self {
         // The brief asks for the monitor of the foreground window.
-        UiOptions { monitor: MonitorChoice::Foreground, metrics: Config::default().layout_metrics() }
+        UiOptions { monitor: MonitorChoice::Foreground, metrics: Config::default().layout_metrics(), size_factor: 1.0 }
     }
 }
 
@@ -234,7 +236,9 @@ impl SwitcherWindow {
         ((now_qpc() - t0) as i128 * 1_000_000 / self.qpc_freq as i128) as u32
     }
 
-    /// Work area and DPI scale of the monitor the switcher should appear on.
+    /// Work area and scale of the monitor the switcher should appear on. The
+    /// scale is the monitor's DPI scale times the configured size factor, so
+    /// layout, text and icons all follow `size_percent` together.
     fn target_monitor(&self) -> (Rect, f32) {
         // SAFETY: monitor queries with live out-pointers; all accept any HWND/point.
         unsafe {
@@ -256,7 +260,7 @@ impl SwitcherWindow {
             };
             let (mut dx, mut dy) = (96u32, 96u32);
             let scale = if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() { dx as f32 / 96.0 } else { 1.0 };
-            (wa, scale)
+            (wa, scale * self.options.size_factor)
         }
     }
 

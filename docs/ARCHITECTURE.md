@@ -81,7 +81,7 @@ State is explicit everywhere: named enum states and named transitions, never com
   `parse_onto(text, last_good)` is what reloads use: a missing key gets its default, a key with a bad value keeps its last good value, so a typo while editing never silently resets a setting.
   `monitor` defaults to `foreground` (the monitor of the active window), as the brief asks.
   `Config::switcher_config()`, `key_filter_config()` and `layout_metrics()` feed the switcher, the hook thread and the layout.
-  Keys: `show_delay_ms`, `theme` (glass/auto/dark/light, default glass), `monitor` (cursor/foreground/primary), `list_width`, `row_height`, `max_rows`, `animation`, `close_key` (q/delete), `same_app_key` (backtick or `vk:0xNN`).
+  Keys: `show_delay_ms`, `theme` (glass/auto/dark/light, default glass), `monitor` (cursor/foreground/primary), `list_width`, `row_height`, `max_rows`, `size_percent` (50 to 200, multiplies the DPI scale so everything grows together), `animation`, `close_key` (q/delete), `same_app_key` (backtick or `vk:0xNN`).
   No TOML crate: a flat subset parser lives in core to keep the exe small.
 
 Additions the foundation made beyond the original brief, and why:
