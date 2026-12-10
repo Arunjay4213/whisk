@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = ["crates/whisk-core", "crates/whisk", "crates/whisk-testwin"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.90"
+
+[workspace.dependencies]
+whisk-core = { path = "crates/whisk-core" }
+# Pinned exactly. One binding crate for all Win32/COM work; no GUI framework.
+windows = { version = "=0.101.0", default-features = false }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+incremental = false
+
+# Fast inner loop: dependencies optimised once, our crates built quickly.
+[profile.dev]
+panic = "abort"
+
+[profile.dev.package."*"]
+opt-level = 1

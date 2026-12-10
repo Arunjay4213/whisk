@@ -1,0 +1,13 @@
+[package]
+name = "whisk-testwin"
+description = "Test-window helper for Whisk end-to-end tests: spawns titled top-level windows that tests may switch to and close."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# testkit adds `windows = { workspace = true, features = [...] }` here.
+
+[lints]
+workspace = true

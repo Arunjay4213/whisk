@@ -1,0 +1,25 @@
+# Cross-compiling native Windows ARM64 from Linux (devbox).
+# Linker: rust-lld (ships with rustup, used in its lld-link flavour).
+# Import libraries and the static CRT: Microsoft CRT + Windows SDK unpacked by
+# `xwin splat` into ~/.local/share/xwin (see docs/ARCHITECTURE.md, "Toolchain").
+# The paths below are absolute because cargo does not expand `~` here; every
+# worktree on devbox runs as the same user, so they are valid everywhere.
+
+[build]
+target = "aarch64-pc-windows-msvc"
+
+[target.aarch64-pc-windows-msvc]
+linker = "rust-lld"
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    # The SDK/CRT libs reference PDBs we do not have; harmless, silence it.
+    "-C", "link-arg=/IGNORE:4099",
+    "-L", "native=/home/ubuntu/.local/share/xwin/crt/lib/aarch64",
+    "-L", "native=/home/ubuntu/.local/share/xwin/sdk/lib/um/aarch64",
+    "-L", "native=/home/ubuntu/.local/share/xwin/sdk/lib/ucrt/aarch64",
+]
+
+[alias]
+# Native unit tests for the pure core (runs on the Linux host, not Windows).
+tcore = "test -p whisk-core --target aarch64-unknown-linux-gnu"
+ccore = "check -p whisk-core --target aarch64-unknown-linux-gnu"

@@ -1,0 +1,12 @@
+[package]
+name = "whisk-core"
+description = "Pure, OS-independent logic for Whisk: key filtering, switcher state machine, search, layout, config."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
