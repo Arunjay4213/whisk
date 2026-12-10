@@ -11,9 +11,13 @@
 //!    a hung-app `Ghost` window that duplicates the real one);
 //! 3. `WS_EX_TOOLWINDOW` or `WS_EX_NOACTIVATE` exclude it unless `WS_EX_APPWINDOW`;
 //! 4. an owned window (without `WS_EX_APPWINDOW`) is shown only when its root
-//!    owner is hidden and it is the root owner's last active popup (the
-//!    `GetLastActivePopup` walk), so each owner group appears once;
-//! 5. then the window must be visible, not DWM-cloaked and titled.
+//!    owner (`GA_ROOTOWNER`) is hidden: a visible owner already represents the
+//!    group (dialogs, palettes), while windows owned by a hidden helper window
+//!    (WinForms `ShowInTaskbar = false`, tray apps) are listed, as Windows does.
+//!    Activating the owner's group is the activation module's job
+//!    (`GetLastActivePopup` of the listed window);
+//! 5. then the window must be visible and not DWM-cloaked. Untitled windows
+//!    are listed like Windows does (the UI shows the app name).
 //!
 //! Windows that fail only step 5 are *parked*: they keep their MRU slot but are
 //! not listed. This is what makes virtual desktop switches keep the order:
@@ -57,8 +61,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{FOLDERID_AppsFolder, IShellItem, KF_FLAG_DONT_VERIFY, SHCreateItemInKnownFolder, SIGDN_NORMALDISPLAY};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_DESTROY, EVENT_SYSTEM_FOREGROUND, EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GW_OWNER,
-    GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetWindow,
+    EVENT_OBJECT_DESTROY, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GW_OWNER,
+    GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
     GetWindowLongPtrW, GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindow, IsWindowVisible,
     WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
@@ -83,8 +87,6 @@ pub enum ParkReason {
     Hidden,
     /// DWM-cloaked: on another virtual desktop, or a suspended UWP frame.
     Cloaked,
-    /// No title yet; re-checked when the switcher opens.
-    Untitled,
 }
 
 /// Why a window is never a switcher candidate.
@@ -132,8 +134,9 @@ fn transition(tracked: bool, class: Classification) -> Transition {
     match (tracked, class) {
         (false, Classification::Switchable) => Transition::Track(Presence::Listed),
         // A hidden window we never listed is not worth remembering (every app has
-        // dozens of hidden top-level helper windows). Cloaked and untitled ones are:
-        // they are real windows on another desktop or about to get a title.
+        // dozens of hidden top-level helper windows). Cloaked ones are: they are
+        // real windows on another desktop, and keep their MRU slot for when the
+        // user comes back.
         (false, Classification::Parked(ParkReason::Hidden)) => Transition::Ignore,
         (false, Classification::Parked(r)) => Transition::Track(Presence::Parked(r)),
         (false, Classification::Gone | Classification::Ineligible(_)) => Transition::Ignore,
@@ -229,6 +232,15 @@ impl WindowCache {
                 }
             }
             EVENT_SYSTEM_FOREGROUND => self.on_foreground(hwnd),
+            // Windows sends a minimised window to the bottom of the z-order, and
+            // its own Alt+Tab lists it last; follow that.
+            EVENT_SYSTEM_MINIMIZESTART => {
+                self.apply(hwnd, classify(hwnd, self.exclude, self.own_pid));
+                if let Some(i) = self.position(hwnd) {
+                    let e = self.entries.remove(i);
+                    self.entries.push(e);
+                }
+            }
             _ => self.apply(hwnd, classify(hwnd, self.exclude, self.own_pid)),
         }
         self.rebuild_listed()
@@ -236,8 +248,8 @@ impl WindowCache {
 
     /// Cheap pass over the tracked windows to run just before the switcher is
     /// shown: re-reads titles (we do not subscribe to the noisy NAMECHANGE
-    /// event), minimised state and eligibility, and lists parked untitled
-    /// windows that got a title. No enumeration; about 2-5 us per window.
+    /// event), minimised state and eligibility of every tracked window. No
+    /// enumeration; measured 26-70 us for 8-14 tracked windows.
     /// If the foreground window is switchable but unknown, a resync is posted
     /// (it runs after the current message, so it never delays the show).
     /// Returns `true` if the listed slice changed.
@@ -655,11 +667,9 @@ pub fn classify(hwnd: HWND, exclude: HWND, own_pid: u32) -> Classification {
             return Classification::Ineligible(Ineligible::NoActivate);
         }
         // SAFETY: GetWindow(GW_OWNER) is a plain read; Err means unowned.
-        if unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|o| !o.is_invalid()) {
-            let owner_root = root_owner(hwnd);
-            // SAFETY: plain reads.
-            let owner_visible = unsafe { IsWindowVisible(owner_root) }.as_bool();
-            if owner_visible || last_visible_popup(owner_root) != hwnd {
+        if let Some(owner) = top_owner(hwnd) {
+            // SAFETY: plain read.
+            if unsafe { IsWindowVisible(owner) }.as_bool() {
                 return Classification::Ineligible(Ineligible::Owned);
             }
         }
@@ -671,31 +681,27 @@ pub fn classify(hwnd: HWND, exclude: HWND, own_pid: u32) -> Classification {
     if is_cloaked(hwnd) {
         return Classification::Parked(ParkReason::Cloaked);
     }
-    let mut buf = [0u16; 2];
-    // SAFETY: buffer is ours; no message is sent.
-    if unsafe { InternalGetWindowText(hwnd, &mut buf) } == 0 {
-        return Classification::Parked(ParkReason::Untitled);
-    }
     Classification::Switchable
 }
 
-/// Walks `GetLastActivePopup` from a root owner to the popup Windows would
-/// activate for the group (the first visible one, or the end of the chain).
-fn last_visible_popup(owner_root: HWND) -> HWND {
-    let mut walk = owner_root;
-    for _ in 0..16 {
-        // SAFETY: plain reads.
-        let next = unsafe { GetLastActivePopup(walk) };
-        if next == walk || next.is_invalid() {
-            break;
-        }
-        walk = next;
-        // SAFETY: plain read.
-        if unsafe { IsWindowVisible(walk) }.as_bool() {
-            break;
+/// The last window of the `GW_OWNER` chain, if `hwnd` is owned. Walked by hand
+/// instead of `GA_ROOTOWNER` because that also follows `GetParent`, which for
+/// a window owned by a hidden helper parked under `HWND_MESSAGE` (WinForms
+/// `ShowInTaskbar = false`) ends at a window that reports visible.
+fn top_owner(hwnd: HWND) -> Option<HWND> {
+    let mut owner = None;
+    let mut cur = hwnd;
+    for _ in 0..32 {
+        // SAFETY: plain read; Err means no owner.
+        match unsafe { GetWindow(cur, GW_OWNER) } {
+            Ok(o) if !o.is_invalid() && o != cur => {
+                owner = Some(o);
+                cur = o;
+            }
+            _ => break,
         }
     }
-    walk
+    owner
 }
 
 /// pid of the app inside a UWP frame (its child CoreWindow), if attached.
