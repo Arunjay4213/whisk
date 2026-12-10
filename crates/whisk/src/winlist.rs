@@ -206,7 +206,27 @@ impl WindowCache {
             resync: ResyncState::Idle,
         };
         cache.refresh_all();
+        cache.rebuild_listed();
         cache
+    }
+
+    /// Whether row 0 of [`WindowCache::windows`] is the foreground window (or
+    /// owns it). `false` when the desktop, the taskbar or an unlisted tool
+    /// window is in front; the switcher then selects row 0 on Open.
+    pub fn foreground_is_first(&self) -> bool {
+        let Some(first) = self.windows.first() else { return false };
+        let first = HWND(first.id.0 as usize as *mut _);
+        // SAFETY: no preconditions.
+        let fg = unsafe { GetForegroundWindow() };
+        !fg.is_invalid() && (fg == first || root_owner(fg) == first || root(fg) == first)
+    }
+
+    /// Moves a window Whisk just activated to the front of the MRU order at
+    /// once, so an Alt+Tab queued before the foreground WinEvent arrives
+    /// already sees the new order. Returns `true` if the listed slice changed.
+    pub fn promote(&mut self, id: WindowId) -> bool {
+        self.on_foreground(HWND(id.0 as usize as *mut _));
+        self.rebuild_listed()
     }
 
     /// Current list, MRU order. Cheap: no OS calls.
@@ -270,6 +290,9 @@ impl WindowCache {
         }
         // SAFETY: no preconditions.
         let fg = unsafe { GetForegroundWindow() };
+        // The real foreground goes first even if its WinEvent is still queued
+        // (two Alt+Tabs with no gap between them).
+        self.on_foreground(fg);
         if !fg.is_invalid()
             && self.position(fg).is_none()
             && self.position(root_owner(fg)).is_none()
@@ -431,7 +454,13 @@ impl WindowCache {
         let aumid = window_aumid.or(proc_id.aumid);
         let (app_key, app_name) = match aumid {
             Some(id) => {
-                let name = self.app_display_name(&id).unwrap_or_else(|| proc_id.exe_name.clone());
+                // While the package's display name is being looked up the app
+                // line stays empty instead of flashing the exe name first.
+                let name = match self.app_display_name(&id) {
+                    Some(name) => name,
+                    None if self.names.is_pending(&id) => String::new(),
+                    None => proc_id.exe_name.clone(),
+                };
                 (id, name)
             }
             None if !proc_id.image_key.is_empty() => (proc_id.image_key, proc_id.exe_name),
@@ -456,9 +485,17 @@ impl WindowCache {
     /// Moves finished app-name lookups into the tracked windows.
     fn apply_names(&mut self) {
         for (aumid, name) in self.names.drain() {
-            let Some(name) = name else { continue };
             for e in self.entries.iter_mut().filter(|e| e.info.app_key == aumid) {
-                e.info.app_name.clone_from(&name);
+                match &name {
+                    Some(name) => e.info.app_name.clone_from(name),
+                    // The lookup failed: fall back to the exe's friendly name.
+                    None if e.info.app_name.is_empty() => {
+                        if let Some(p) = self.processes.get(&e.info.pid) {
+                            e.info.app_name.clone_from(&p.exe_name);
+                        }
+                    }
+                    None => {}
+                }
             }
         }
     }
@@ -542,6 +579,10 @@ impl NameResolver {
             self.lookups.insert(aumid.clone(), NameLookup::Resolved(name.clone()));
         }
         done
+    }
+
+    fn is_pending(&self, aumid: &str) -> bool {
+        matches!(self.lookups.get(aumid), Some(NameLookup::Pending))
     }
 
     fn any_pending(&self) -> bool {
@@ -778,29 +819,29 @@ fn read_process_identity(pid: u32) -> ProcessIdentity {
     let aumid = (unsafe { GetApplicationUserModelId(h.0, &mut alen, Some(PWSTR(abuf.as_mut_ptr()))) } == WIN32_ERROR(0))
         .then(|| String::from_utf16_lossy(&abuf[..(alen as usize).saturating_sub(1)]))
         .filter(|s| !s.is_empty());
-    let exe_name = file_description(&path).unwrap_or_else(|| exe_stem(&path));
+    let [description, product] = version_strings(&path, ["FileDescription", "ProductName"]);
+    let exe_name = whisk_core::appname::friendly_name(description.as_deref(), product.as_deref(), &path);
     ProcessIdentity { image_key: path.to_lowercase(), aumid, exe_name }
 }
 
-fn exe_stem(path: &str) -> String {
-    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file).to_owned()
-}
-
-/// `FileDescription` from the exe's version resource, in its first language.
-fn file_description(path: &str) -> Option<String> {
+/// Strings (`FileDescription`, `ProductName`, ...) from the exe's version
+/// resource, each in the first language that has it. Reads the file once.
+fn version_strings<const N: usize>(path: &str, names: [&str; N]) -> [Option<String>; N] {
+    let mut out = [const { None }; N];
     if path.is_empty() {
-        return None;
+        return out;
     }
     let wpath: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
     // SAFETY: NUL-terminated path; reads a file's version resource.
     let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(wpath.as_ptr()), None) };
     if size == 0 {
-        return None;
+        return out;
     }
     let mut data = vec![0u8; size as usize];
     // SAFETY: `data` has `size` bytes.
-    unsafe { GetFileVersionInfoW(PCWSTR(wpath.as_ptr()), None, size, data.as_mut_ptr() as *mut _) }.ok()?;
+    if unsafe { GetFileVersionInfoW(PCWSTR(wpath.as_ptr()), None, size, data.as_mut_ptr() as *mut _) }.is_err() {
+        return out;
+    }
     let mut langs: Vec<(u16, u16)> = Vec::new();
     let mut p: *mut core::ffi::c_void = core::ptr::null_mut();
     let mut n = 0u32;
@@ -812,22 +853,25 @@ fn file_description(path: &str) -> Option<String> {
         langs.extend(table.as_chunks::<2>().0.iter().map(|c| (c[0], c[1])));
     }
     langs.extend([(0x0409, 0x04B0), (0x0409, 0x04E4), (0x0000, 0x04B0)]);
-    for (lang, cp) in langs {
-        let key: Vec<u16> = format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\FileDescription").encode_utf16().chain(Some(0)).collect();
-        let mut v: *mut core::ffi::c_void = core::ptr::null_mut();
-        let mut vlen = 0u32;
-        // SAFETY: as above; `vlen` is in characters including the NUL.
-        if unsafe { VerQueryValueW(data.as_ptr() as *const _, PCWSTR(key.as_ptr()), &mut v, &mut vlen) }.as_bool() && !v.is_null() && vlen > 1 {
-            // SAFETY: `vlen` UTF-16 units inside `data`.
-            let s = unsafe { core::slice::from_raw_parts(v as *const u16, vlen as usize) };
-            let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
-            let d = String::from_utf16_lossy(&s[..end]).trim().to_owned();
-            if !d.is_empty() {
-                return Some(d);
+    for (slot, name) in out.iter_mut().zip(names) {
+        for &(lang, cp) in &langs {
+            let key: Vec<u16> = format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{name}").encode_utf16().chain(Some(0)).collect();
+            let mut v: *mut core::ffi::c_void = core::ptr::null_mut();
+            let mut vlen = 0u32;
+            // SAFETY: as above; `vlen` is in characters including the NUL.
+            if unsafe { VerQueryValueW(data.as_ptr() as *const _, PCWSTR(key.as_ptr()), &mut v, &mut vlen) }.as_bool() && !v.is_null() && vlen > 1 {
+                // SAFETY: `vlen` UTF-16 units inside `data`.
+                let s = unsafe { core::slice::from_raw_parts(v as *const u16, vlen as usize) };
+                let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+                let d = String::from_utf16_lossy(&s[..end]).trim().to_owned();
+                if !d.is_empty() {
+                    *slot = Some(d);
+                    break;
+                }
             }
         }
     }
-    None
+    out
 }
 
 /// Reads title, app name, app key, pid and minimised state for one window

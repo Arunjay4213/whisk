@@ -466,6 +466,20 @@ impl KeyFilter {
         was
     }
 
+    /// Hands the current press of `vkc` back to the system and ends any open
+    /// session: the key becomes [`HeldKey::DownPassed`], so its repeats and
+    /// its up pass too. Every other held key keeps its state (a key swallowed
+    /// on its down stays swallowed on its up). Used when the hook passes a key
+    /// the filter had decided to swallow (the UI is hung, or the post failed).
+    /// Returns `Command::Cancel` if a session was open before this key.
+    pub fn hand_back(&mut self, vkc: u16, was: FilterState) -> Option<Command> {
+        self.state = FilterState::Idle;
+        if self.held(vkc) == HeldKey::DownSwallowed {
+            self.set_held(vkc, HeldKey::DownPassed);
+        }
+        was.is_open().then_some(Command::Cancel)
+    }
+
     /// Forgets everything and starts over from the real key state: no session,
     /// no swallowed keys, and exactly the side-specific modifiers for which
     /// `is_down` is true. Used when the OS stops delivering events for a while
@@ -1084,6 +1098,26 @@ mod tests {
         // After it ends, plain keys pass again.
         assert_eq!(down(&mut f, vk::KEY_A), KeyVerdict::PASS);
         assert_eq!(up(&mut f, vk::KEY_A), KeyVerdict::PASS);
+    }
+
+    #[test]
+    fn hand_back_passes_the_key_and_keeps_other_swallowed_keys() {
+        let mut f = filter();
+        open_sticky(&mut f);
+        assert!(down(&mut f, vk::KEY_A).swallow);
+        assert!(down(&mut f, vk::DOWN).swallow);
+        assert_eq!(f.hand_back(vk::DOWN, FilterState::Sticky), Some(Command::Cancel));
+        assert_eq!(f.state(), FilterState::Idle);
+        assert_eq!(down(&mut f, vk::DOWN), KeyVerdict::PASS);
+        assert_eq!(up(&mut f, vk::DOWN), KeyVerdict::PASS);
+        assert_eq!(up(&mut f, vk::KEY_A), KeyVerdict::swallow(None));
+        // The Open Tab handed back: Alt+Tab goes to Windows, its up passes.
+        down(&mut f, vk::LMENU);
+        assert!(down(&mut f, vk::TAB).swallow);
+        assert_eq!(f.hand_back(vk::TAB, FilterState::Idle), None);
+        assert_eq!(up(&mut f, vk::TAB), KeyVerdict::PASS);
+        assert_eq!(up(&mut f, vk::LMENU), KeyVerdict::PASS);
+        assert!(f.all_released());
     }
 
     #[test]

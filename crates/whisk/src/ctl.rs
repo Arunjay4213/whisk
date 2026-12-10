@@ -214,6 +214,7 @@ pub fn phase_name(p: Phase) -> &'static str {
         Phase::Hidden => "hidden",
         Phase::Pending => "pending",
         Phase::Visible => "visible",
+        Phase::Sticky => "sticky",
     }
 }
 

@@ -306,11 +306,14 @@ fn out(line: &str) {
 
 unsafe extern "system" fn router_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        msg::WM_WHISK_COMMAND => {
-            hook::ack_command();
+        msg::WM_WHISK_HOOK_COMMAND => {
+            let decoded = hook::unpack_hook_command(wp.0, lp.0);
+            if let Some((_, seq, _)) = decoded {
+                hook::ack_hook_command(seq);
+            }
             let m = mini();
             let n = m.mru.len();
-            match Command::decode(wp.0, lp.0) {
+            match decoded.map(|d| d.0) {
                 Some(Command::Open { reverse }) => {
                     m.session = Some(if n < 2 { 0 } else if reverse { n - 1 } else { 1 });
                     out("open");

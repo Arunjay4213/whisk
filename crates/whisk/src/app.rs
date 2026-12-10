@@ -21,20 +21,27 @@ use std::time::Duration;
 use whisk_core::config::Config;
 use whisk_core::switcher::{Effect, Phase, Switcher};
 use whisk_core::Command;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE, KillTimer, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_TIMER, WNDCLASSW,
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::core::{PCWSTR, w};
+use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GA_ROOTOWNER,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
+    HWND_MESSAGE, IsWindow, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_TIMER, WNDCLASSW,
+};
+use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::activate::{self, Activation};
 use crate::ctl::{self, CtlRequest, CtlServer};
 use crate::icons::IconCache;
 use crate::msg::{
-    WM_WHISK_COMMAND, WM_WHISK_CTL, WM_WHISK_HOOK_STATUS, WM_WHISK_ICON_READY, WM_WHISK_SHELL, WM_WHISK_WINEVENT,
+    WM_WHISK_COMMAND, WM_WHISK_CTL, WM_WHISK_HOOK_COMMAND, WM_WHISK_HOOK_STATUS, WM_WHISK_ICON_READY, WM_WHISK_SHELL,
+    WM_WHISK_WINEVENT,
 };
 use crate::shell::single_instance::{self, Acquire};
 use crate::shell::{self, HookHealth, Shell, ShellEvent, logging};
@@ -48,6 +55,10 @@ use crate::{Cli, bench, hook};
 const TIMER_SHOW: usize = 1;
 /// Router timer: `--exit-after`.
 const TIMER_EXIT: usize = 2;
+/// Router timer: re-read titles while the switcher is on screen (it only
+/// exists while shown, so idle CPU stays at zero).
+const TIMER_TITLES: usize = 3;
+const TITLES_MS: u32 = 250;
 
 /// Default lifetime of `--demo` when no `--exit-after` is given.
 const DEMO_DEFAULT_EXIT_MS: u32 = 5000;
@@ -78,6 +89,19 @@ enum CommandSource {
     Control,
     /// The show-delay timer, or the window cache reporting a list change.
     Internal,
+    /// Another window took the foreground during a session, or a hook command
+    /// arrived too late to act on.
+    Guard,
+}
+
+/// What the UI thread watches about the foreground window during a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForegroundGuard {
+    /// No session is open.
+    NoSession,
+    /// A session is open; this window was in front when it opened. Another
+    /// window forcing itself to the foreground ends the session.
+    Watching(HWND),
 }
 
 /// State of the keyboard hook thread.
@@ -115,6 +139,7 @@ struct App {
     /// The control pipe. `None` if it failed to start.
     ctl: Option<CtlServer>,
     lifecycle: Lifecycle,
+    guard: ForegroundGuard,
 }
 
 thread_local! {
@@ -128,15 +153,24 @@ impl App {
                 if let Some(cmd) = Command::decode(wparam.0, lparam.0) {
                     let source = match cmd {
                         Command::Hover(_) | Command::Click(_) => CommandSource::Mouse,
-                        _ => CommandSource::Keyboard,
+                        _ => CommandSource::Internal,
                     };
                     self.dispatch(cmd, source);
                 }
-                // Tells the hook thread the UI is alive (hung-UI fallback).
-                hook::ack_command();
+            }
+            WM_WHISK_HOOK_COMMAND => {
+                if let Some((cmd, seq, time)) = hook::unpack_hook_command(wparam.0, lparam.0) {
+                    self.on_hook_command(cmd, time);
+                    // Tells the hook thread the UI is alive (hung-UI fallback).
+                    hook::ack_hook_command(seq);
+                }
             }
             WM_WHISK_WINEVENT => {
-                if self.cache.on_event(HWND(wparam.0 as *mut _), lparam.0 as u32) {
+                let (hwnd, event) = (HWND(wparam.0 as *mut _), lparam.0 as u32);
+                if event == EVENT_SYSTEM_FOREGROUND {
+                    self.on_foreground_changed(hwnd);
+                }
+                if self.cache.on_event(hwnd, event) {
                     self.windows_changed();
                 }
             }
@@ -154,6 +188,16 @@ impl App {
                     let _ = unsafe { KillTimer(Some(self.router), TIMER_SHOW) };
                     self.dispatch(Command::ShowDelayElapsed, CommandSource::Internal);
                 }
+                TIMER_TITLES => {
+                    if self.switcher.phase().is_shown() {
+                        if self.cache.revalidate() {
+                            self.windows_changed();
+                        }
+                    } else {
+                        // SAFETY: killing our own router timer.
+                        let _ = unsafe { KillTimer(Some(self.router), TIMER_TITLES) };
+                    }
+                }
                 TIMER_EXIT => {
                     // SAFETY: killing our own router timer.
                     let _ = unsafe { KillTimer(Some(self.router), TIMER_EXIT) };
@@ -166,13 +210,77 @@ impl App {
         }
     }
 
+    /// A command from the keyboard hook, with the key's event time.
+    ///
+    /// A command that waited longer than [`hook::STALE_COMMAND_MS`] in the
+    /// queue (the UI thread was hung or stalled) is not replayed as if the key
+    /// had just been pressed: Open, navigation and close commands are dropped,
+    /// and a Commit becomes a Cancel, so nothing switches seconds after the
+    /// keys. Cancel and typing still apply. The hook's filter is returned to
+    /// Idle when a dropped Open leaves it in a session the UI never showed.
+    fn on_hook_command(&mut self, cmd: Command, time: u32) {
+        // SAFETY: no preconditions. Same clock as KBDLLHOOKSTRUCT.time.
+        let age = unsafe { GetTickCount() }.wrapping_sub(time);
+        if age <= hook::STALE_COMMAND_MS {
+            self.dispatch(cmd, CommandSource::Keyboard);
+            return;
+        }
+        let late = match cmd {
+            Command::Cancel | Command::Char(_) | Command::Backspace => Some(cmd),
+            Command::Commit => Some(Command::Cancel),
+            _ => None,
+        };
+        hook::count_stale_drop();
+        log(&format!("stale hook command {cmd:?} ({age} ms old): {}", match late {
+            Some(c) if c == cmd => "applied".to_owned(),
+            Some(c) => format!("applied as {c:?}"),
+            None => "dropped".to_owned(),
+        }));
+        match late {
+            Some(c) => self.dispatch(c, CommandSource::Keyboard),
+            None if matches!(cmd, Command::Open { .. } | Command::OpenSticky { .. })
+                && self.switcher.phase() == Phase::Hidden =>
+            {
+                if let Keyboard::Hooked(h) = &self.keyboard {
+                    h.end_session();
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Another window became the foreground window.
+    fn on_foreground_changed(&mut self, fg: HWND) {
+        hook::set_stand_down(foreground_stands_down(fg));
+        let ForegroundGuard::Watching(origin) = self.guard else { return };
+        if fg.is_invalid() || fg == origin || fg == self.window.hwnd() || self.switcher.phase() == Phase::Hidden {
+            return;
+        }
+        // SAFETY: plain queries that accept any window handle.
+        let (origin_alive, owned_by_origin) =
+            unsafe { (IsWindow(Some(origin)).as_bool(), GetAncestor(fg, GA_ROOTOWNER) == origin) };
+        if !origin_alive || owned_by_origin {
+            // The window in front was closed (Q/Delete) or showed its own dialog:
+            // follow it instead of ending the session.
+            self.guard = ForegroundGuard::Watching(fg);
+            return;
+        }
+        log(&format!("foreground taken by {:#x} during a session: cancelling", fg.0 as usize));
+        self.dispatch(Command::Cancel, CommandSource::Guard);
+    }
+
     /// The single path every command takes (hook, mouse, ctl, timer, list changes).
     fn dispatch(&mut self, cmd: Command, source: CommandSource) {
         let before = self.switcher.phase();
-        if before == Phase::Hidden && matches!(cmd, Command::Open { .. }) {
+        if before == Phase::Hidden && matches!(cmd, Command::Open { .. } | Command::OpenSticky { .. }) {
             // Titles and minimised state are not event-driven (NAMECHANGE is not
             // subscribed): refresh them for the snapshot Open takes. 26-70 us.
-            self.cache.revalidate();
+            if self.cache.revalidate() {
+                self.prewarm_icons();
+            }
+            self.switcher.set_foreground_first(self.cache.foreground_is_first());
+            // SAFETY: no preconditions.
+            self.guard = ForegroundGuard::Watching(unsafe { GetForegroundWindow() });
         }
         bench::probe::command_received(cmd, before);
         let effects = self.switcher.handle(cmd, self.cache.windows());
@@ -183,12 +291,16 @@ impl App {
         if before != after {
             log(&format!("session {before:?} -> {after:?} on {cmd:?} from {source:?}"));
         }
+        if after == Phase::Hidden {
+            self.guard = ForegroundGuard::NoSession;
+        }
         if before != Phase::Hidden && after == Phase::Hidden {
             bench::probe::session_ended();
-            if matches!(source, CommandSource::Mouse | CommandSource::Control) {
-                // The UI ended the session while Alt may still be held: return the
-                // key filter to Idle so Tab and letters are not eaten with nothing
-                // on screen. (A keyboard Commit/Cancel already did that itself.)
+            if source != CommandSource::Keyboard {
+                // The UI ended the session while Alt may still be held (or a sticky
+                // session is open): return the key filter to Idle so Tab and letters
+                // are not eaten with nothing on screen. (A keyboard Commit/Cancel
+                // already did that itself.)
                 if let Keyboard::Hooked(h) = &self.keyboard {
                     h.end_session();
                 }
@@ -209,12 +321,26 @@ impl App {
                 self.window.show(&self.switcher.view(), &self.icons);
                 bench::probe::frame_presented();
                 self.sync_icon_size();
+                let mut r = RECT::default();
+                // SAFETY: our own window; `r` is a valid out-parameter.
+                if unsafe { GetWindowRect(self.window.hwnd(), &mut r) }.is_ok() {
+                    hook::set_panel_rect(r.left, r.top, r.right, r.bottom);
+                }
+                // SAFETY: arming a timer on our own router window.
+                unsafe { SetTimer(Some(self.router), TIMER_TITLES, TITLES_MS, None) };
             }
             Effect::Redraw => self.redraw(),
-            Effect::Hide => self.window.hide(),
+            Effect::Hide => {
+                self.window.hide();
+                // SAFETY: killing our own router timer.
+                let _ = unsafe { KillTimer(Some(self.router), TIMER_TITLES) };
+            }
             Effect::SetPreview(target) => self.window.set_preview(target),
             Effect::Activate(id) => match activate::activate_window(id) {
-                Activation::Activated { .. } => {}
+                Activation::Activated { .. } => {
+                    // The new order counts at once, even for an Alt+Tab already queued.
+                    self.cache.promote(id);
+                }
                 other => log(&format!("activate {:#x}: {other:?}", id.0)),
             },
             Effect::Close(id) => {
@@ -381,6 +507,36 @@ impl App {
     }
 }
 
+/// Whether Alt+Tab should be left to `fg` (remote desktop, virtual machine,
+/// full-screen Direct3D game); see `whisk_core::standdown`. About 20-50 us.
+fn foreground_stands_down(fg: HWND) -> bool {
+    // SAFETY: the shell query has no preconditions.
+    let d3d = matches!(unsafe { SHQueryUserNotificationState() }, Ok(QUNS_RUNNING_D3D_FULL_SCREEN));
+    if fg.is_invalid() {
+        return d3d;
+    }
+    let mut class = [0u16; 64];
+    // SAFETY: the buffer is ours; the call accepts any window handle.
+    let n = unsafe { GetClassNameW(fg, &mut class) }.max(0) as usize;
+    let class = String::from_utf16_lossy(&class[..n]);
+    let mut pid = 0u32;
+    // SAFETY: pid is a valid out-pointer.
+    unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+    let mut path = String::new();
+    // SAFETY: limited-information access; the handle is closed before returning.
+    if let Ok(h) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        // SAFETY: buffer and length are ours.
+        if unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.is_ok() {
+            path = String::from_utf16_lossy(&buf[..len as usize]);
+        }
+        // SAFETY: our own handle.
+        let _ = unsafe { CloseHandle(h) };
+    }
+    whisk_core::standdown::stands_down(&path, &class, d3d)
+}
+
 fn start_keyboard(router: HWND, config: &Config) -> Keyboard {
     match hook::spawn(router, config.key_filter_config()) {
         Ok(h) => Keyboard::Hooked(h),
@@ -393,8 +549,8 @@ fn start_keyboard(router: HWND, config: &Config) -> Keyboard {
 
 extern "system" fn router_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_WHISK_COMMAND | WM_WHISK_WINEVENT | WM_WHISK_ICON_READY | WM_WHISK_CTL | WM_WHISK_HOOK_STATUS
-        | WM_WHISK_SHELL | WM_TIMER => {
+        WM_WHISK_COMMAND | WM_WHISK_HOOK_COMMAND | WM_WHISK_WINEVENT | WM_WHISK_ICON_READY | WM_WHISK_CTL
+        | WM_WHISK_HOOK_STATUS | WM_WHISK_SHELL | WM_TIMER => {
             let handled = APP.with(|a| match a.try_borrow_mut() {
                 Ok(mut guard) => {
                     if let Some(app) = guard.as_mut() {
@@ -537,7 +693,10 @@ fn start_and_run(cli: &Cli, mode: RunMode) -> windows::core::Result<()> {
         shell,
         ctl,
         lifecycle: Lifecycle::Running,
+        guard: ForegroundGuard::NoSession,
     };
+    // SAFETY: no preconditions.
+    hook::set_stand_down(foreground_stands_down(unsafe { GetForegroundWindow() }));
     app.prewarm_icons();
     if mode == RunMode::Normal {
         app.keyboard = start_keyboard(router, &app.config);

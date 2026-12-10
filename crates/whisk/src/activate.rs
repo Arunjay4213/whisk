@@ -14,10 +14,18 @@
 //!    queue, `BringWindowToTop` + `SetForegroundWindow`, detach. Skipped when the
 //!    foreground window is hung, so a hung app can never hang Whisk.
 //!
+//! The listed window is resolved to the window that should get the keyboard
+//! first: `GetLastActivePopup` gives the owned popup the user last used (a
+//! modal dialog, a Save As box); if it is visible and enabled it is activated
+//! instead of its (disabled) owner, as Windows' own Alt+Tab does.
+//!
 //! The whole sequence runs at most twice (one retry). Minimised windows are
 //! restored with `ShowWindowAsync`, which never waits on the target thread.
-//! Success is judged by the real foreground window afterwards (same root
-//! owner, so a modal dialog popping up in front of its owner counts).
+//! Success is judged by the real foreground window afterwards: it must be the
+//! target or a window owned by it (a dialog popping up in front counts). A
+//! sibling that merely shares a root owner does not: two listed windows of one
+//! owner (WinForms owned forms, several windows of one hidden owner) are
+//! different switch targets.
 //! Windows of elevated processes are detected and reported as
 //! [`Activation::Elevated`] instead of failing silently.
 
@@ -35,9 +43,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsHungAppWindow,
-    IsIconic, IsWindow, PostMessageW, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WM_CLOSE,
+    BringWindowToTop, GW_OWNER, GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowThreadProcessId,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SW_RESTORE, SetForegroundWindow,
+    ShowWindowAsync, WM_CLOSE,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 
 /// Result of [`activate_window`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +105,7 @@ pub fn activate_window(id: WindowId) -> Activation {
     if !exists(hwnd) {
         return Activation::Gone;
     }
-    if is_foreground(hwnd) && !iconic(hwnd) {
+    if !iconic(hwnd) && foreground() == resolve_target(hwnd) {
         return Activation::Activated { strategy: Strategy::Direct, attempts: 1 };
     }
     // A refused SetForegroundWindow makes the target's taskbar button flash, so
@@ -139,19 +149,49 @@ fn iconic(hwnd: HWND) -> bool {
     unsafe { IsIconic(hwnd) }.as_bool()
 }
 
-fn root(hwnd: HWND) -> HWND {
-    // SAFETY: GetAncestor accepts any window handle (returns null for invalid ones).
-    let r = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
-    if r.0.is_null() { hwnd } else { r }
-}
-
-fn is_foreground(hwnd: HWND) -> bool {
+fn foreground() -> HWND {
     // SAFETY: no preconditions.
-    let fg = unsafe { GetForegroundWindow() };
-    !fg.0.is_null() && (fg == hwnd || root(fg) == root(hwnd))
+    unsafe { GetForegroundWindow() }
 }
 
-/// Waits up to [`SETTLE`] for `hwnd` to become the foreground window.
+/// The window that should get the keyboard when `listed` is chosen: its last
+/// active owned popup when that is visible and enabled (a modal dialog, which
+/// leaves its owner disabled), else `listed` itself.
+fn resolve_target(listed: HWND) -> HWND {
+    // SAFETY: plain queries that accept any window handle.
+    unsafe {
+        let popup = GetLastActivePopup(listed);
+        if !popup.0.is_null() && popup != listed && IsWindowVisible(popup).as_bool() && IsWindowEnabled(popup).as_bool() {
+            popup
+        } else {
+            listed
+        }
+    }
+}
+
+/// `true` when `fg` is `target` or is owned (directly or through other owned
+/// windows) by `target`.
+fn is_or_owned_by(fg: HWND, target: HWND) -> bool {
+    let mut w = fg;
+    for _ in 0..32 {
+        if w.0.is_null() {
+            return false;
+        }
+        if w == target {
+            return true;
+        }
+        // SAFETY: GetWindow accepts any window handle (null for invalid ones).
+        w = unsafe { GetWindow(w, GW_OWNER) }.unwrap_or_default();
+    }
+    false
+}
+
+/// `listed` (or the popup it resolves to) is in the foreground.
+fn is_foreground(listed: HWND) -> bool {
+    is_or_owned_by(foreground(), resolve_target(listed))
+}
+
+/// Waits up to [`SETTLE`] for `hwnd` (or its active popup) to become the foreground window.
 fn settled(hwnd: HWND) -> bool {
     let start = Instant::now();
     loop {
@@ -172,6 +212,8 @@ fn try_strategy(hwnd: HWND, strategy: Strategy) -> bool {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
+        let listed = hwnd;
+        let hwnd = resolve_target(listed);
         match strategy {
             Strategy::Direct => SetForegroundWindow(hwnd).as_bool(),
             Strategy::InputUnlock => {

@@ -5,10 +5,10 @@
 //! [`whisk_core::keyfilter::KeyEvent`], runs the `KeyFilter` (kept in a
 //! thread-local owned only by this thread, so there are no locks), returns 1 to
 //! swallow or calls `CallNextHookEx`, and posts any Command with
-//! `PostMessageW(router, WM_WHISK_COMMAND, ..)`. It never allocates, locks,
+//! `PostMessageW(router, WM_WHISK_HOOK_COMMAND, ..)`. It never allocates, locks,
 //! logs, or blocks. If the UI thread is hung, posts queue up and the keyboard
 //! keeps working; if the UI thread stops answering for longer than
-//! [`UI_HUNG_AFTER_MS`], Alt+Tab is handed back to Windows (see [`ack_command`]).
+//! [`UI_HUNG_AFTER_MS`], Alt+Tab is handed back to Windows (see [`ack_hook_command`]).
 //!
 //! Everything slow happens on the same thread but outside the callback, in the
 //! message pump, triggered by thread messages the callback posts to itself:
@@ -19,26 +19,47 @@
 //! * Session watchdog (every [`SESSION_WATCH_MS`] ms, only while a session is
 //!   open): if Alt is no longer down but the hook never saw it released (the OS
 //!   dropped the event), resynchronise, which commits the session.
-//! * Hook refresh (every [`REFRESH_MS`] ms, but only if there was user input
-//!   since the last refresh): install a fresh hook, then remove the old one.
-//!   This repairs a hook Windows removed silently (LowLevelHooksTimeout, sleep,
-//!   desktop switches) and keeps Whisk first in the hook chain. If removing the
-//!   old hook fails, Windows had already dropped it: that is counted as a lost
-//!   hook and reported with `WM_WHISK_HOOK_STATUS`.
+//! * Hook health check (every [`REFRESH_MS`] ms, only while no session is
+//!   open): the hook is re-installed only on evidence that it was lost: the
+//!   keyboard was used since the last check (`GetAsyncKeyState`'s "pressed
+//!   since" bit) but the callback saw no event at all. A blind periodic
+//!   re-install would move Whisk to the front of the hook chain every few
+//!   seconds and take Alt+Tab away from any other program that installed a
+//!   hook later on purpose (a remote desktop client, another switcher), and
+//!   two such programs would take the keyboard from each other mid-session.
+//!   If removing the old hook fails, Windows had already dropped it: that is
+//!   counted as a lost hook and reported with `WM_WHISK_HOOK_STATUS`. The same
+//!   tick drops keys the filter believes held that are not down any more (key
+//!   releases missed while the secure desktop or an elevated window had the
+//!   keyboard).
 //! * Session lock / disconnect (`WM_WTSSESSION_CHANGE` on a message-only
 //!   window): the filter is reset (an open session is cancelled); on unlock the
-//!   modifiers are re-read and the hook is refreshed.
+//!   key state is re-read and the hook is refreshed.
+//! * Sticky session (Ctrl+Alt+Tab): a `WH_MOUSE_LL` hook lives only while it is
+//!   open; a button press outside the switcher panel cancels the session (the
+//!   click itself passes). The watchdog ends a sticky session when the UI
+//!   thread stops answering, so the keyboard is never captured by a hung UI.
+//!
+//! Before a Tab that would open a session is swallowed, the modifiers are
+//! confirmed with `GetAsyncKeyState` (non-blocking), so a modifier release the
+//! hook never saw (secure desktop, elevated window, dropped events) cannot make
+//! a plain Tab open a session or make Alt+Tab pass to Windows.
+//!
+//! Commands from the hook travel in `WM_WHISK_HOOK_COMMAND` with a sequence
+//! number and the key's event time ([`pack_hook_command`]); the UI thread
+//! acknowledges the sequence number ([`ack_hook_command`]) and drops commands
+//! that waited too long in its queue (a hung UI must not replay a switch
+//! seconds later).
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use whisk_core::Command;
 use whisk_core::keyfilter::{
-    FilterState, InjectedPolicy, KeyDirection, KeyEvent, KeyFilter, KeyFilterConfig, KeySource, Modifiers,
-    OWN_INJECTION_TAG,
+    FilterState, InjectedPolicy, KeyDirection, KeyEvent, KeyFilter, KeyFilterConfig, KeySource, OWN_INJECTION_TAG,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
@@ -47,18 +68,24 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetLastInput
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-use crate::msg::{WM_WHISK_COMMAND, WM_WHISK_HOOK_STATUS, WM_WHISK_QUIT};
+use crate::msg::{WM_WHISK_HOOK_COMMAND, WM_WHISK_HOOK_STATUS, WM_WHISK_QUIT};
 
 /// Private thread messages of the hook thread (posted to its own queue, never to a window).
 const HM_SESSION_OPENED: u32 = WM_APP + 0x40;
 const HM_SET_CONFIG: u32 = WM_APP + 0x41;
 /// The UI ended the session on its own (mouse click, control channel): return the filter to Idle.
 const HM_END_SESSION: u32 = WM_APP + 0x42;
+/// The callback ended a sticky session (Enter, Esc, click outside): remove the mouse hook.
+const HM_SESSION_CLOSED: u32 = WM_APP + 0x43;
 
 /// Session watchdog period (only runs while a session is open).
 pub const SESSION_WATCH_MS: u32 = 100;
-/// Hook refresh period (skipped when there was no input since the last refresh).
+/// Hook health-check period (see the module docs; it re-installs only on evidence of loss).
 pub const REFRESH_MS: u32 = 10_000;
+/// A hook command older than this when the UI thread gets to it is stale
+/// (the UI was hung or very busy). Stale Open and navigation commands are
+/// dropped and a stale Commit becomes a Cancel, so nothing switches late.
+pub const STALE_COMMAND_MS: u32 = 500;
 /// The UI thread is considered hung when it has not acknowledged a posted
 /// command for this long; Alt+Tab then goes to Windows instead of Whisk.
 pub const UI_HUNG_AFTER_MS: u32 = 750;
@@ -86,6 +113,10 @@ struct Stats {
     watchdog_commits: AtomicU64,
     session_resets: AtomicU64,
     mask_keys: AtomicU64,
+    sticky_sessions: AtomicU64,
+    mouse_dismissals: AtomicU64,
+    stand_down_passes: AtomicU64,
+    stale_dropped: AtomicU64,
     max_ns: AtomicU64,
     /// [`HookStatus`] as u32.
     status: AtomicU32,
@@ -103,14 +134,28 @@ static STATS: Stats = Stats {
     watchdog_commits: AtomicU64::new(0),
     session_resets: AtomicU64::new(0),
     mask_keys: AtomicU64::new(0),
+    sticky_sessions: AtomicU64::new(0),
+    mouse_dismissals: AtomicU64::new(0),
+    stand_down_passes: AtomicU64::new(0),
+    stale_dropped: AtomicU64::new(0),
     max_ns: AtomicU64::new(0),
     status: AtomicU32::new(HookStatus::NotStarted as u32),
     hist: [const { AtomicU32::new(0) }; BUCKETS],
 };
 
-/// Commands the UI thread has handled (see [`ack_command`]). 0 means "never
-/// acknowledged", which disables hung-UI detection (safe default).
+/// Sequence number of the last hook command the UI thread handled (see
+/// [`ack_hook_command`]). The hook numbers its posts from 1, so 0 means "none
+/// yet", which equals "caught up" before the first post.
 static UI_ACKED: AtomicU32 = AtomicU32::new(0);
+
+/// Screen rectangle of the switcher panel (physical pixels), written by the UI
+/// thread when it shows the window, read by the mouse hook of a sticky session.
+static PANEL: [AtomicI32; 4] = [const { AtomicI32::new(0) }; 4];
+
+/// Whether Alt+Tab is left to the foreground application right now (a remote
+/// desktop or virtual machine window, or a full-screen Direct3D game). Written
+/// by the UI thread on every foreground change, read by the hook callback.
+static STAND_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// Lifecycle of the keyboard hook, as reported by [`stats`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +203,10 @@ pub struct HookStats {
     pub watchdog_commits: u64,
     pub session_resets: u64,
     pub mask_keys: u64,
+    pub sticky_sessions: u64,
+    pub mouse_dismissals: u64,
+    pub stand_down_passes: u64,
+    pub stale_dropped: u64,
     pub max_ns: u64,
     /// Upper bound of the bucket holding the median / 99th percentile (100 ns resolution).
     pub p50_ns: u64,
@@ -172,6 +221,7 @@ impl HookStats {
                 "{{\"status\":\"{}\",\"events\":{},\"swallowed\":{},\"commands_posted\":{},",
                 "\"posts_failed\":{},\"ui_hung_bypasses\":{},\"refreshes\":{},\"hooks_lost\":{},",
                 "\"watchdog_commits\":{},\"session_resets\":{},\"mask_keys\":{},",
+                "\"sticky_sessions\":{},\"mouse_dismissals\":{},\"stand_down_passes\":{},\"stale_dropped\":{},",
                 "\"callback_ns\":{{\"p50\":{},\"p99\":{},\"max\":{}}}}}"
             ),
             self.status.unwrap_or(HookStatus::NotStarted).name(),
@@ -185,6 +235,10 @@ impl HookStats {
             self.watchdog_commits,
             self.session_resets,
             self.mask_keys,
+            self.sticky_sessions,
+            self.mouse_dismissals,
+            self.stand_down_passes,
+            self.stale_dropped,
             self.p50_ns,
             self.p99_ns,
             self.max_ns,
@@ -227,6 +281,10 @@ pub fn stats() -> HookStats {
         watchdog_commits: STATS.watchdog_commits.load(Relaxed),
         session_resets: STATS.session_resets.load(Relaxed),
         mask_keys: STATS.mask_keys.load(Relaxed),
+        sticky_sessions: STATS.sticky_sessions.load(Relaxed),
+        mouse_dismissals: STATS.mouse_dismissals.load(Relaxed),
+        stand_down_passes: STATS.stand_down_passes.load(Relaxed),
+        stale_dropped: STATS.stale_dropped.load(Relaxed),
         max_ns,
         p50_ns: percentile(50),
         p99_ns: percentile(99),
@@ -239,13 +297,56 @@ fn record_duration(ns: u64) {
     STATS.max_ns.fetch_max(ns, Relaxed);
 }
 
-/// Call on the UI thread after handling each `WM_WHISK_COMMAND` that came from
-/// the hook. Lets the hook thread tell a hung UI thread from a busy one: if
-/// commands stay unacknowledged for [`UI_HUNG_AFTER_MS`], the next Alt+Tab is
-/// passed to Windows so the user can still switch windows. Never calling it
-/// simply disables that fallback.
-pub fn ack_command() {
-    UI_ACKED.fetch_add(1, Relaxed);
+/// Call on the UI thread after handling each `WM_WHISK_HOOK_COMMAND`, with the
+/// sequence number [`unpack_hook_command`] returned. Lets the hook thread tell
+/// a hung UI thread from a busy one: if a posted command stays unacknowledged
+/// for [`UI_HUNG_AFTER_MS`], the next Alt+Tab is passed to Windows and an open
+/// sticky session is ended, so the keyboard keeps working. Tracking starts
+/// with the first post; commands from other sources are never acknowledged
+/// here, so they cannot hide a hang.
+pub fn ack_hook_command(seq: u32) {
+    UI_ACKED.store(seq, Relaxed);
+}
+
+/// Counts a stale hook command the UI dropped (for `ctl state`).
+pub fn count_stale_drop() {
+    STATS.stale_dropped.fetch_add(1, Relaxed);
+}
+
+/// Packs a hook command with its sequence number and event time (ms, the
+/// `GetTickCount` clock) into `WM_WHISK_HOOK_COMMAND`'s words. Never allocates.
+/// Layout: wParam = tag (16 bits) | seq << 16; lParam = arg (32 bits) | time << 32.
+pub const fn pack_hook_command(cmd: Command, seq: u32, time: u32) -> (usize, isize) {
+    let (tag, arg) = cmd.encode();
+    let w = (tag & 0xFFFF) | ((seq as usize) << 16);
+    let l = ((arg as u32 as u64) | ((time as u64) << 32)) as isize;
+    (w, l)
+}
+
+/// Inverse of [`pack_hook_command`]: (command, sequence number, event time).
+pub fn unpack_hook_command(w: usize, l: isize) -> Option<(Command, u32, u32)> {
+    let l = l as u64;
+    let cmd = Command::decode(w & 0xFFFF, (l & 0xFFFF_FFFF) as u32 as isize)?;
+    Some((cmd, (w >> 16) as u32, (l >> 32) as u32))
+}
+
+/// The UI thread reports the panel's screen rectangle after showing it (for
+/// the sticky session's click-outside rule).
+pub fn set_panel_rect(left: i32, top: i32, right: i32, bottom: i32) {
+    for (a, v) in PANEL.iter().zip([left, top, right, bottom]) {
+        a.store(v, Relaxed);
+    }
+}
+
+fn inside_panel(pt: POINT) -> bool {
+    let [l, t, r, b] = [0, 1, 2, 3].map(|i| PANEL[i].load(Relaxed));
+    pt.x >= l && pt.x < r && pt.y >= t && pt.y < b
+}
+
+/// The UI thread sets this when the foreground window should get Alt+Tab
+/// itself (remote desktop, virtual machine, full-screen game).
+pub fn set_stand_down(on: bool) {
+    STAND_DOWN.store(on, Relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -258,6 +359,13 @@ enum Install {
     NotInstalled,
 }
 
+/// The mouse hook of a sticky session.
+#[derive(Clone, Copy, Debug)]
+enum MouseWatch {
+    Off,
+    Installed(HHOOK),
+}
+
 /// The session watchdog timer.
 #[derive(Clone, Copy, Debug)]
 enum SessionWatch {
@@ -268,14 +376,13 @@ enum SessionWatch {
 /// What the hook thread believes about the UI thread's responsiveness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UiLiveness {
-    /// The UI has never acknowledged a command: detection disabled.
-    NotTracked,
     Responsive,
     Hung,
 }
 
-/// Tracks unacknowledged posts. `mark_*` is the last time the acknowledged
-/// count was seen to move (or to be caught up), in `KBDLLHOOKSTRUCT.time` ms.
+/// Tracks unacknowledged posts. `posted` is the sequence number of the last
+/// post; `mark_*` is the last time the acknowledged number was seen to move
+/// (or to be caught up), in `GetTickCount` ms.
 struct UiWatch {
     posted: u32,
     mark_acked: u32,
@@ -294,9 +401,6 @@ impl UiWatch {
 
     fn liveness(&mut self, now: u32) -> UiLiveness {
         let acked = UI_ACKED.load(Relaxed);
-        if acked == 0 {
-            return UiLiveness::NotTracked;
-        }
         if acked == self.posted || acked != self.mark_acked {
             self.mark_acked = acked;
             self.mark_time = now;
@@ -312,9 +416,12 @@ struct HookState {
     thread_id: u32,
     install: Install,
     watch: SessionWatch,
+    mouse: MouseWatch,
     ui: UiWatch,
-    /// `GetLastInputInfo` tick at the last refresh.
+    /// `GetLastInputInfo` tick at the last health check.
     last_input_tick: u32,
+    /// `STATS.events` at the last health check.
+    last_events: u64,
 }
 
 thread_local! {
@@ -323,21 +430,26 @@ thread_local! {
     static STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
 }
 
-fn current_modifiers() -> Modifiers {
+/// Whether a key is down right now, from the OS's asynchronous key state.
+/// Non-blocking and allocation-free, so the hook callback may call it.
+fn async_down(vk: u16) -> bool {
     // SAFETY: GetAsyncKeyState has no preconditions.
-    let down = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
-    Modifiers { alt: down(0x12), shift: down(0x10), ctrl: down(0x11), win: down(0x5B) || down(0x5C) }
+    (unsafe { GetAsyncKeyState(vk as i32) } as u16) & 0x8000 != 0
 }
 
 impl HookState {
     fn post(&mut self, cmd: Command, now: u32) -> bool {
         self.ui.before_post(now);
-        let (w, l) = cmd.encode();
+        let mut seq = self.ui.posted.wrapping_add(1);
+        if seq == 0 {
+            seq = 1; // 0 is "nothing acknowledged yet"
+        }
+        let (w, l) = pack_hook_command(cmd, seq, now);
         // SAFETY: PostMessageW never blocks and does not allocate; `router` may be
         // stale (UI thread gone), in which case the call just fails.
-        let ok = unsafe { PostMessageW(Some(self.router), WM_WHISK_COMMAND, WPARAM(w), LPARAM(l)) }.is_ok();
+        let ok = unsafe { PostMessageW(Some(self.router), WM_WHISK_HOOK_COMMAND, WPARAM(w), LPARAM(l)) }.is_ok();
         if ok {
-            self.ui.posted = self.ui.posted.wrapping_add(1);
+            self.ui.posted = seq;
             STATS.commands_posted.fetch_add(1, Relaxed);
         } else {
             STATS.posts_failed.fetch_add(1, Relaxed);
@@ -358,33 +470,70 @@ impl HookState {
         let direction = if kb.flags.0 & LLKHF_UP.0 != 0 { KeyDirection::Up } else { KeyDirection::Down };
         let ev = KeyEvent { vk: (kb.vkCode & 0xFFFF) as u16, direction, source };
 
+        if direction == KeyDirection::Down && self.filter.would_open(ev.vk) {
+            if STAND_DOWN.load(Relaxed) && source != KeySource::OwnInjection {
+                // A remote desktop, VM or full-screen game is in front: it gets Alt+Tab.
+                STATS.stand_down_passes.fetch_add(1, Relaxed);
+                return false;
+            }
+            // Confirm the modifiers with the OS before a Tab can open a session:
+            // releases the hook never saw (secure desktop, elevated window,
+            // dropped events) would otherwise open a session on a plain Tab or
+            // pass Alt+Tab to Windows. GetAsyncKeyState reads the state before
+            // this event, never blocks and never allocates.
+            let _ = self.filter.resync_keys(async_down);
+        }
+
         let before = self.filter.state();
         let verdict = self.filter.on_key(ev);
-        if let Some(cmd) = verdict.command {
-            if let Command::Open { .. } = cmd {
-                crate::bench::probe::hook_open_key();
-                // Hand Alt+Tab back to Windows if Whisk's UI cannot respond.
-                let hung = self.ui.liveness(kb.time) == UiLiveness::Hung;
-                if hung || !self.post(cmd, kb.time) {
-                    if hung {
-                        STATS.ui_hung_bypasses.fetch_add(1, Relaxed);
-                    }
-                    let mods = self.filter.modifiers();
-                    self.filter.reset(mods);
-                    return false;
-                }
-            } else {
+        if verdict.swallow && self.ui.liveness(kb.time) == UiLiveness::Hung {
+            // The UI thread is not answering: never capture keys for it. Alt+Tab
+            // goes to Windows and an open session (held or sticky) ends; this
+            // key passes, and keys swallowed earlier stay swallowed until released.
+            STATS.ui_hung_bypasses.fetch_add(1, Relaxed);
+            if let Some(cmd) = self.filter.hand_back(ev.vk, before) {
                 self.post(cmd, kb.time);
             }
+            return false;
         }
-        if before == FilterState::Idle && self.filter.state() == FilterState::Session {
+        if let Some(cmd) = verdict.command {
+            if let Command::Open { .. } | Command::OpenSticky { .. } = cmd {
+                crate::bench::probe::hook_open_key();
+            }
+            let opening = matches!(cmd, Command::Open { .. } | Command::OpenSticky { .. });
+            if !self.post(cmd, kb.time) && opening {
+                // The UI cannot be reached: hand Alt+Tab back to Windows.
+                let _ = self.filter.hand_back(ev.vk, before);
+                return false;
+            }
+        }
+        if before == FilterState::Idle && self.filter.state().is_open() {
+            if self.filter.state() == FilterState::Sticky {
+                STATS.sticky_sessions.fetch_add(1, Relaxed);
+            }
             // SAFETY: posting to our own thread queue never blocks.
             let _ = unsafe { PostThreadMessageW(self.thread_id, HM_SESSION_OPENED, WPARAM(0), LPARAM(0)) };
+        }
+        if before == FilterState::Sticky && !self.filter.state().is_open() {
+            // SAFETY: posting to our own thread queue never blocks.
+            let _ = unsafe { PostThreadMessageW(self.thread_id, HM_SESSION_CLOSED, WPARAM(0), LPARAM(0)) };
         }
         if verdict.swallow {
             STATS.swallowed.fetch_add(1, Relaxed);
         }
         verdict.swallow
+    }
+
+    /// A mouse button went down while a sticky session is open.
+    fn on_mouse_button(&mut self, pt: POINT, time: u32) {
+        if self.filter.state() != FilterState::Sticky || inside_panel(pt) {
+            return;
+        }
+        STATS.mouse_dismissals.fetch_add(1, Relaxed);
+        self.filter.end_session();
+        self.post(Command::Cancel, time);
+        // SAFETY: posting to our own thread queue never blocks.
+        let _ = unsafe { PostThreadMessageW(self.thread_id, HM_SESSION_CLOSED, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -408,6 +557,49 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
     }
     // SAFETY: forwarding the arguments we were given, as the hook contract requires.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// The `WH_MOUSE_LL` callback, installed only while a sticky session is open.
+/// Never swallows: a click outside the panel cancels the session and still
+/// reaches whatever the user clicked.
+unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32
+        && matches!(wparam.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN)
+    {
+        // SAFETY: for HC_ACTION, lparam points to a MSLLHOOKSTRUCT valid for this call.
+        let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        STATE.with(|s| {
+            if let Ok(mut guard) = s.try_borrow_mut()
+                && let Some(st) = guard.as_mut()
+            {
+                st.on_mouse_button(ms.pt, ms.time);
+            }
+        });
+    }
+    // SAFETY: forwarding the arguments we were given, as the hook contract requires.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn install_mouse_hook(st: &mut HookState) {
+    if let MouseWatch::Off = st.mouse {
+        // SAFETY: plain Win32 calls; the callback is a 'static function in this module.
+        let hook = unsafe {
+            GetModuleHandleW(PCWSTR::null())
+                .ok()
+                .and_then(|m| SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), Some(m.into()), 0).ok())
+        };
+        if let Some(h) = hook {
+            st.mouse = MouseWatch::Installed(h);
+        }
+    }
+}
+
+fn remove_mouse_hook(st: &mut HookState) {
+    if let MouseWatch::Installed(h) = st.mouse {
+        // SAFETY: our own hook handle.
+        let _ = unsafe { UnhookWindowsHookEx(h) };
+        st.mouse = MouseWatch::Off;
+    }
 }
 
 fn install_hook() -> Option<HHOOK> {
@@ -442,7 +634,7 @@ fn refresh_hook(st: &mut HookState) {
             post_status(st.router, false);
             post_status(st.router, true);
             // Keys released while unhooked were never seen.
-            if let Some(cmd) = st.filter.resync(current_modifiers()) {
+            if let Some(cmd) = st.filter.resync_keys(async_down) {
                 st.post(cmd, tick_now());
             }
         }
@@ -490,26 +682,70 @@ fn disarm_session_watch(st: &mut HookState) {
 
 /// One watchdog tick while a session is open.
 fn session_watch_tick(st: &mut HookState) {
-    if st.filter.state() == FilterState::Idle {
-        disarm_session_watch(st);
-        return;
-    }
-    let mods = current_modifiers();
-    if !mods.alt {
-        // The Alt release never reached the hook (dropped by the OS).
-        if let Some(cmd) = st.filter.resync(mods) {
-            STATS.watchdog_commits.fetch_add(1, Relaxed);
-            st.post(cmd, tick_now());
+    match st.filter.state() {
+        FilterState::Idle => {
+            disarm_session_watch(st);
+            remove_mouse_hook(st);
         }
-        disarm_session_watch(st);
+        FilterState::Session => {
+            if !async_down(0x12) {
+                // The Alt release never reached the hook (dropped by the OS).
+                if let Some(cmd) = st.filter.resync_keys(async_down) {
+                    STATS.watchdog_commits.fetch_add(1, Relaxed);
+                    st.post(cmd, tick_now());
+                }
+                disarm_session_watch(st);
+            }
+        }
+        FilterState::Sticky => {
+            if st.ui.liveness(tick_now()) == UiLiveness::Hung {
+                // Never leave the keyboard captured by a UI that does not answer.
+                STATS.ui_hung_bypasses.fetch_add(1, Relaxed);
+                st.filter.end_session();
+                st.post(Command::Cancel, tick_now());
+                disarm_session_watch(st);
+                remove_mouse_hook(st);
+            }
+        }
     }
 }
 
 fn session_interrupted(st: &mut HookState) {
     STATS.session_resets.fetch_add(1, Relaxed);
     disarm_session_watch(st);
-    if let Some(cmd) = st.filter.reset(Modifiers::default()) {
+    remove_mouse_hook(st);
+    if let Some(cmd) = st.filter.reset(|_| false) {
         st.post(cmd, tick_now());
+    }
+}
+
+/// The periodic health check (see the module docs). Runs only while no session is open.
+fn health_tick(st: &mut HookState) {
+    if st.filter.state().is_open() {
+        return;
+    }
+    // Keys the filter believes held but that are up now: their releases were missed.
+    if !st.filter.all_released() {
+        let _ = st.filter.resync_keys(async_down);
+    }
+    let input = last_input_tick();
+    let events = STATS.events.load(Relaxed);
+    let input_moved = input != st.last_input_tick;
+    let hook_saw_nothing = events == st.last_events;
+    // Read and clear every key's "pressed since the last call" bit. It is shared
+    // with other callers, so it can miss a press (then no refresh: harmless)
+    // but never invents one.
+    let mut key_pressed = false;
+    for vk in 0x08..0xFF {
+        // SAFETY: GetAsyncKeyState has no preconditions.
+        if unsafe { GetAsyncKeyState(vk) } & 1 != 0 {
+            key_pressed = true;
+        }
+    }
+    st.last_input_tick = input;
+    st.last_events = events;
+    if input_moved && hook_saw_nothing && key_pressed {
+        refresh_hook(st);
     }
 }
 
@@ -541,7 +777,7 @@ unsafe extern "system" fn session_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             }
             WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => {
                 with_state(|st| {
-                    st.filter.reset(current_modifiers());
+                    st.filter.reset(async_down);
                     refresh_hook(st);
                 });
             }
@@ -600,7 +836,7 @@ pub enum MenuMask {
     Off,
 }
 
-/// Starts the hook thread. `router` receives `WM_WHISK_COMMAND` and
+/// Starts the hook thread. `router` receives `WM_WHISK_HOOK_COMMAND` and
 /// `WM_WHISK_HOOK_STATUS`. Returns once the hook is installed (or failed).
 pub fn spawn(router: HWND, config: KeyFilterConfig) -> windows::core::Result<HookThread> {
     spawn_with(router, config, MenuMask::On)
@@ -647,7 +883,7 @@ fn hook_thread_main(
     crate::shell::panic::register_keyboard_hook(Some(hook));
     let mut filter = KeyFilter::new(config);
     // Alt may already be held (e.g. restart during a key press).
-    filter.reset(current_modifiers());
+    filter.reset(async_down);
     STATE.with(|s| {
         *s.borrow_mut() = Some(HookState {
             filter,
@@ -655,8 +891,10 @@ fn hook_thread_main(
             thread_id,
             install: Install::Installed(hook),
             watch: SessionWatch::Off,
-            ui: UiWatch { posted: 0, mark_acked: 0, mark_time: 0 },
+            mouse: MouseWatch::Off,
+            ui: UiWatch { posted: UI_ACKED.load(Relaxed), mark_acked: UI_ACKED.load(Relaxed), mark_time: tick_now() },
             last_input_tick: last_input_tick(),
+            last_events: STATS.events.load(Relaxed),
         })
     });
     STATS.status.store(HookStatus::Installed as u32, Relaxed);
@@ -678,8 +916,14 @@ fn hook_thread_main(
                 WM_WHISK_QUIT => break,
                 HM_SESSION_OPENED => {
                     let open = with_state(|st| {
-                        arm_session_watch(st);
-                        st.filter.state() == FilterState::Session
+                        let state = st.filter.state();
+                        if state.is_open() {
+                            arm_session_watch(st);
+                        }
+                        if state == FilterState::Sticky {
+                            install_mouse_hook(st);
+                        }
+                        state.is_open()
                     });
                     if open == Some(true) && mask == MenuMask::On {
                         // Outside the callback: SendInput is allowed to take its time here.
@@ -693,6 +937,16 @@ fn hook_thread_main(
                     with_state(|st| {
                         st.filter.end_session();
                         disarm_session_watch(st);
+                        remove_mouse_hook(st);
+                    });
+                    continue;
+                }
+                HM_SESSION_CLOSED => {
+                    with_state(|st| {
+                        if !st.filter.state().is_open() {
+                            disarm_session_watch(st);
+                            remove_mouse_hook(st);
+                        }
                     });
                     continue;
                 }
@@ -702,13 +956,7 @@ fn hook_thread_main(
                     continue;
                 }
                 WM_TIMER if msg.wParam.0 == refresh_timer && refresh_timer != 0 => {
-                    with_state(|st| {
-                        let input = last_input_tick();
-                        if input != st.last_input_tick {
-                            st.last_input_tick = input;
-                            refresh_hook(st);
-                        }
-                    });
+                    with_state(health_tick);
                     continue;
                 }
                 WM_TIMER => {
@@ -732,6 +980,7 @@ fn hook_thread_main(
     let state = STATE.with(|s| s.borrow_mut().take());
     if let Some(mut st) = state {
         disarm_session_watch(&mut st);
+        remove_mouse_hook(&mut st);
         if let Install::Installed(h) = st.install {
             crate::shell::panic::register_keyboard_hook(None);
             // SAFETY: our own hook handle.
@@ -796,6 +1045,19 @@ mod tests {
         ] {
             let (w, l) = pack_config(c);
             assert_eq!(unpack_config(w, l), c);
+        }
+    }
+
+    #[test]
+    fn hook_command_roundtrip() {
+        for (c, seq, t) in [
+            (Command::Open { reverse: true }, 1u32, 0u32),
+            (Command::OpenSticky { reverse: false }, 0xFFFF_FFFF, 0xFFFF_FFFF),
+            (Command::Char('\u{10FFFF}'), 77, 123_456),
+            (Command::PageDown, 5, 9),
+        ] {
+            let (w, l) = pack_hook_command(c, seq, t);
+            assert_eq!(unpack_hook_command(w, l), Some((c, seq, t)));
         }
     }
 }

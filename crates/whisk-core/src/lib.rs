@@ -9,12 +9,14 @@
 //! [`view`], [`search`] signature, [`layout`] types, [`config`] types.
 #![forbid(unsafe_code)]
 
+pub mod appname;
 pub mod command;
 pub mod config;
 pub mod keyfilter;
 pub mod layout;
 pub mod model;
 pub mod search;
+pub mod standdown;
 pub mod switcher;
 pub mod view;
 
