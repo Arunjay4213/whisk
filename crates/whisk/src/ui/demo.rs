@@ -15,7 +15,7 @@
 //! - `WHISK_DEMO_LONG=1`     give row 2 a very long title (ellipsis check)
 //! - `WHISK_DEMO_MINWIN=1`   add a minimised window of our own (placeholder card check)
 //! - `WHISK_DEMO_CYCLE_MS=m` move the selection down every m ms (repaint timing)
-//! - `WHISK_DEMO_IDLE=1`     at the end hide, wait for the surface release, measure idle memory
+//! - `WHISK_DEMO_IDLE=1`     at the end hide, wait for the renderer cool-down, measure idle memory
 //! - `WHISK_DEMO_D3D=1`      also measure the rejected Direct3D 11 + Direct2D device path
 //! - `WHISK_DEMO_REPORT=C:\path.json` write measurements as JSON
 //! - `WHISK_DEMO_NO_ICONS=1` never deliver icons (placeholder tiles)
@@ -36,9 +36,8 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
@@ -69,7 +68,7 @@ impl IconLookup for DemoIcons {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DemoPhase {
     Showing,
-    /// Hidden, waiting for the surface release to measure idle memory.
+    /// Hidden, waiting a moment before measuring idle memory.
     MeasuringIdle,
 }
 
@@ -95,13 +94,7 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-pub fn private_bytes() -> usize {
-    let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
-    // SAFETY: `c` is a live PROCESS_MEMORY_COUNTERS_EX whose size is passed; the
-    // EX struct starts with the base struct.
-    let _ = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb) };
-    c.PrivateUsage
-}
+use super::private_bytes;
 
 impl Demo {
     fn view(&self) -> ViewModel {
@@ -183,12 +176,28 @@ fn percentile(v: &[u32], p: f32) -> u32 {
 }
 
 fn finish(d: &mut Demo) {
+    // The rejected alternative is measured last so it cannot inflate the numbers above.
+    if env("WHISK_DEMO_D3D").is_some() {
+        let layout = d.ui.layout(&d.view());
+        match d3d_probe::measure(layout.window.w as u32, layout.window.h as u32) {
+            Ok((delta, create_ms, frame_ms)) => {
+                d.note("d3d_private_bytes_delta", delta);
+                d.note("d3d_device_create_ms", format!("{create_ms:.2}"));
+                d.note("d3d_first_frame_ms", format!("{frame_ms:.2}"));
+            }
+            Err(e) => d.note("d3d_error", e),
+        }
+    }
     let perf = d.ui.perf().clone();
     d.note("show_us", format!("{:?}", perf.show_us));
     d.note("redraw_count", perf.redraw_us.len());
     d.note("redraw_us_p50", percentile(&perf.redraw_us, 0.5));
     d.note("redraw_us_p95", percentile(&perf.redraw_us, 0.95));
     d.note("redraw_us_max", perf.redraw_us.iter().max().copied().unwrap_or(0));
+    d.note("show_private_bytes_steps", format!("{:?}", perf.show_private_bytes));
+    d.note("render_us_p50", percentile(&perf.render_us, 0.5));
+    d.note("render_us_p95", percentile(&perf.render_us, 0.95));
+    d.note("last_damage_rects", perf.last_damage_rects);
     d.note("last_damage_fraction", format!("{:.3}", perf.last_damage_fraction));
     d.note("icon_events", d.icon_events);
     d.note("scale", d.ui.scale());
@@ -245,7 +254,7 @@ extern "system" fn router_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     d.ui.set_preview(None);
                     d.ui.hide();
                     // SAFETY: arming our own timer.
-                    unsafe { SetTimer(Some(hwnd), TIMER_IDLE_MEASURE, super::window::SURFACE_KEEP_MS + 600, None) };
+                    unsafe { SetTimer(Some(hwnd), TIMER_IDLE_MEASURE, super::window::RENDERER_KEEP_MS + 700, None) };
                 } else {
                     finish(d);
                     // SAFETY: no preconditions.
@@ -256,7 +265,7 @@ extern "system" fn router_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             WM_TIMER if wparam.0 == TIMER_IDLE_MEASURE => {
                 // SAFETY: killing our own timer.
                 let _ = unsafe { KillTimer(Some(hwnd), TIMER_IDLE_MEASURE) };
-                d.note("private_bytes_idle_after_release", private_bytes());
+                d.note("private_bytes_idle_after_hide", private_bytes());
                 finish(d);
                 // SAFETY: no preconditions.
                 unsafe { PostQuitMessage(0) };
@@ -489,7 +498,6 @@ pub fn run(cli: &crate::Cli) -> ExitCode {
         _ => Theme::Auto,
     };
 
-    let d3d = if env("WHISK_DEMO_D3D").is_some() { Some(d3d_probe::measure(1600, 760)) } else { None };
 
     let mut windows = enumerate();
     let own_min = if env("WHISK_DEMO_MINWIN").is_some() { create_minimized_window() } else { None };
@@ -603,11 +611,6 @@ pub fn run(cli: &crate::Cli) -> ExitCode {
     demo.note("private_bytes_before_show", pb_before_show);
     demo.note("private_bytes_after_first_show", pb_after_show);
     demo.note("create_us", create_us);
-    if let Some((delta, create_ms, frame_ms)) = d3d {
-        demo.note("d3d_private_bytes_delta", delta);
-        demo.note("d3d_device_create_ms", format!("{create_ms:.2}"));
-        demo.note("d3d_first_frame_ms", format!("{frame_ms:.2}"));
-    }
     assert_eq!(demo.ui.visibility(), Visibility::Shown);
     DEMO.with(|c| *c.borrow_mut() = Some(demo));
 
@@ -650,8 +653,8 @@ mod d3d_probe {
 
     /// (private bytes added, device creation ms, first frame ms). Objects stay
     /// alive until return so the delta includes them.
-    pub fn measure(w: u32, h: u32) -> (isize, f64, f64) {
-        let before = super::private_bytes() as isize;
+    pub fn measure(w: u32, h: u32) -> Result<(isize, f64, f64), String> {
+        let before = crate::ui::private_bytes() as isize;
         let t0 = std::time::Instant::now();
         // SAFETY: standard device creation; every out-pointer is a live local.
         let r = unsafe {
@@ -683,13 +686,12 @@ mod d3d_probe {
                     ctx.FillRoundedRectangle(&rr, &brush);
                 }
                 ctx.EndDraw(None, None)?;
-                ctx.Flush(None, None)?;
                 let frame = t1.elapsed().as_secs_f64() * 1000.0;
-                let after = super::private_bytes() as isize;
+                let after = crate::ui::private_bytes() as isize;
                 std::hint::black_box((&dev, &ctx, &target));
                 Ok((after - before, created, frame))
             })()
         };
-        r.unwrap_or((-1, -1.0, -1.0))
+        r.map_err(|e| e.to_string())
     }
 }

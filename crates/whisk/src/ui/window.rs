@@ -1,8 +1,8 @@
 //! Window class registration, creation (hidden WS_POPUP, WS_EX_TOOLWINDOW |
 //! WS_EX_TOPMOST | WS_EX_NOACTIVATE), WndProc, mouse input and DPI messages. Owner: ui.
 //!
-//! The WndProc only touches [`Shared`]: the last layout (for hit testing), the
-//! pixel surface (for `WM_PAINT`) and small explicit state enums. Every borrow of
+//! The WndProc only touches [`Shared`]: the last layout (for hit testing) and
+//! small explicit state enums. Every borrow of
 //! a `RefCell` in here is short and never spans a call that can send messages,
 //! and `SwitcherWindow` follows the same rule, so re-entrant messages (a
 //! `WM_PAINT` sent by `UpdateWindow`, for example) can never hit a live borrow.
@@ -13,21 +13,32 @@ use std::rc::Rc;
 use whisk_core::Command;
 use whisk_core::layout::Layout;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{BLACKNESS, BeginPaint, BitBlt, EndPaint, PAINTSTRUCT, PatBlt, SRCCOPY};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 use super::hittest;
-use super::renderer::Surface;
+use super::renderer::Renderer;
 use crate::msg::WM_WHISK_COMMAND;
 
-/// Timer that releases the pixel surface a while after the switcher hides.
-pub const TIMER_RELEASE_SURFACE: usize = 1;
-/// How long the surface is kept after hiding, so quick repeated Alt+Tabs reuse it.
-pub const SURFACE_KEEP_MS: u32 = 4000;
-
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
+
+/// One-shot timer that releases the renderer a while after the switcher hides.
+pub const TIMER_COOL_DOWN: usize = 1;
+/// How long the renderer stays warm after hiding. Repeated Alt+Tabs inside this
+/// window show in ~12 ms; after it the process drops back to its idle memory.
+pub const RENDERER_KEEP_MS: u32 = 8000;
+
+/// Whether Direct2D is loaded. Measured on the target laptop: a factory that has
+/// drawn holds ~7 MB of private memory (software rasteriser and glyph caches)
+/// that only releasing the factory gives back.
+pub enum RendererSlot {
+    /// Nothing loaded (idle).
+    Cold,
+    /// Factories, text formats and render target ready.
+    Warm(Box<Renderer>),
+}
 
 /// Where the mouse is relative to the switcher, as far as hover is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,11 +66,22 @@ pub enum PaletteState {
     Stale,
 }
 
+/// Whether the window's pixels (held by DWM's redirection surface) still show
+/// the last frame we drew.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameState {
+    Valid,
+    /// Windows asked for a repaint we could not serve from the WndProc; the next
+    /// redraw must paint everything.
+    Lost,
+}
+
 /// State shared between `SwitcherWindow` and the WndProc. UI thread only.
 pub struct Shared {
     pub router: HWND,
     pub layout: RefCell<Layout>,
-    pub surface: RefCell<Surface>,
+    pub frame: Cell<FrameState>,
+    pub renderer: RefCell<RendererSlot>,
     pub pointer: Cell<Pointer>,
     pub press: Cell<Press>,
     pub wheel_carry: Cell<i32>,
@@ -71,7 +93,8 @@ impl Shared {
         Shared {
             router,
             layout: RefCell::new(Layout::default()),
-            surface: RefCell::new(Surface::Released),
+            frame: Cell::new(FrameState::Valid),
+            renderer: RefCell::new(RendererSlot::Cold),
             pointer: Cell::new(Pointer::Tracking { hovered: None }),
             press: Cell::new(Press::Idle),
             wheel_carry: Cell::new(0),
@@ -164,24 +187,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     };
     match msg {
         WM_PAINT => {
+            // Frames are drawn by SwitcherWindow straight after every change and
+            // the window is validated then, so a WM_PAINT here means DWM lost our
+            // pixels (rare). Validate and make the next redraw a full one.
             let mut ps = PAINTSTRUCT::default();
-            // SAFETY: BeginPaint/EndPaint pair on our own window; the DIB's DC is
-            // valid while the surface borrow is held, and nothing in between can
-            // send messages.
+            // SAFETY: BeginPaint/EndPaint pair on our own window.
             unsafe {
-                let hdc = BeginPaint(hwnd, &mut ps);
-                let r = ps.rcPaint;
-                let (w, h) = (r.right - r.left, r.bottom - r.top);
-                match &*sh.surface.borrow() {
-                    Surface::Ready(dib) => {
-                        let _ = BitBlt(hdc, r.left, r.top, w, h, Some(dib.dc()), r.left, r.top, SRCCOPY);
-                    }
-                    Surface::Released => {
-                        let _ = PatBlt(hdc, r.left, r.top, w, h, BLACKNESS);
-                    }
-                }
+                let _ = BeginPaint(hwnd, &mut ps);
                 let _ = EndPaint(hwnd, &ps);
             }
+            sh.frame.set(FrameState::Lost);
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -246,12 +261,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             LRESULT(0)
         }
-        WM_TIMER if wparam.0 == TIMER_RELEASE_SURFACE => {
-            // SAFETY: killing our own timer.
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_RELEASE_SURFACE) };
-            // SAFETY: IsWindowVisible accepts our own HWND.
-            if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-                *sh.surface.borrow_mut() = Surface::Released;
+        WM_TIMER if wparam.0 == TIMER_COOL_DOWN => {
+            // SAFETY: killing our own timer; IsWindowVisible accepts our own HWND.
+            let hidden = unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_COOL_DOWN);
+                !IsWindowVisible(hwnd).as_bool()
+            };
+            if hidden && let Ok(mut slot) = sh.renderer.try_borrow_mut() {
+                *slot = RendererSlot::Cold;
             }
             LRESULT(0)
         }

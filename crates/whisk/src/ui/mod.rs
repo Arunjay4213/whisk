@@ -29,25 +29,25 @@ use whisk_core::config::{Config, MonitorChoice, Theme};
 use whisk_core::layout::{self, Layout, LayoutInput, LayoutMetrics, Rect};
 use whisk_core::view::ViewModel;
 use whisk_core::WindowId;
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow, UpdateWindow,
+    GdiFlush, GetDC, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow, ReleaseDC, ValidateRect,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetCursorPos, GetForegroundWindow, HWND_TOPMOST, KillTimer, SW_HIDE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow,
+    DestroyWindow, GetCursorPos, GetForegroundWindow, HWND_TOPMOST, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE,
+    KillTimer, SWP_NOREDRAW, SWP_NOZORDER, SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow,
 };
 use windows::core::BOOL;
 
 use crate::icons::{IconBitmap, IconCache};
 use backdrop::Palette;
 use preview::Preview;
-use renderer::{Dib, PreviewContent, Renderer, Scene, Surface};
-use window::{PaletteState, Shared};
+use renderer::{PreviewContent, Renderer, Scene};
+use window::{FrameState, PaletteState, RendererSlot, Shared};
 
 /// Read access to app icons. Implemented by the real [`IconCache`]; the demo
 /// harness has its own.
@@ -102,6 +102,12 @@ pub struct PerfStats {
     pub show_us: Vec<u32>,
     /// Microseconds per `redraw()` (render damage + blit).
     pub redraw_us: Vec<u32>,
+    /// Microseconds spent in Direct2D + BitBlt per redraw (part of `redraw_us`).
+    pub render_us: Vec<u32>,
+    /// Number of damage rectangles of the last redraw.
+    pub last_damage_rects: usize,
+    /// Private bytes at the steps of the last show: entry, after SetWindowPos, after render.
+    pub show_private_bytes: [usize; 3],
     /// Damaged area of the last redraw as a share of the window, 0..1.
     pub last_damage_fraction: f32,
 }
@@ -129,7 +135,6 @@ struct Drawn {
 pub struct SwitcherWindow {
     hwnd: HWND,
     shared: Rc<Shared>,
-    renderer: Renderer,
     theme: Theme,
     palette: Palette,
     options: UiOptions,
@@ -150,6 +155,17 @@ fn now_qpc() -> i64 {
     t
 }
 
+/// Private (committed) bytes of this process, for measurements.
+pub fn private_bytes() -> usize {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+    // SAFETY: `c` is a live PROCESS_MEMORY_COUNTERS_EX whose size is passed; the
+    // EX struct starts with the base struct.
+    let _ = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb) };
+    c.PrivateUsage
+}
+
 fn icon_id<I: IconLookup + ?Sized>(icons: &I, key: &str) -> usize {
     icons.icon(key).map_or(0, |i| i.pixels.as_ptr() as usize)
 }
@@ -162,14 +178,12 @@ impl SwitcherWindow {
         let hwnd = window::create(&shared)?;
         let palette = Palette::load(theme);
         backdrop::apply(hwnd, &palette);
-        let renderer = Renderer::new()?;
         let mut freq = 0i64;
         // SAFETY: out-pointer to a live local.
         let _ = unsafe { QueryPerformanceFrequency(&mut freq) };
         let mut w = SwitcherWindow {
             hwnd,
             shared,
-            renderer,
             theme,
             palette,
             options: UiOptions::default(),
@@ -181,12 +195,10 @@ impl SwitcherWindow {
             perf: PerfStats::default(),
             qpc_freq: freq.max(1),
         };
-        // Pre-create the text formats for the current monitor so the first show
-        // does not pay for them.
+        // Direct2D stays unloaded until the first show (idle memory first).
         let (wa, scale) = w.target_monitor();
         w.work_area = wa;
         w.scale = scale;
-        w.renderer.set_scale(scale)?;
         Ok(w)
     }
 
@@ -271,29 +283,37 @@ impl SwitcherWindow {
         }
     }
 
-    /// Paints `damage` of the scene into the surface (creating it if needed) and
-    /// remembers what was drawn. Returns false if nothing could be drawn.
-    fn render<I: IconLookup + ?Sized>(&mut self, view: &ViewModel, layout: &Layout, icons: &I, damage: &[Rect]) -> bool {
+    /// Paints `damage` of the scene onto the window and remembers what was drawn.
+    fn render<I: IconLookup + ?Sized>(&mut self, view: &ViewModel, layout: &Layout, icons: &I, damage: &[Rect]) {
         let content = self.preview.content(layout.preview);
-        let (w, h) = (layout.window.w, layout.window.h);
-        {
-            let mut surface = self.shared.surface.borrow_mut();
-            let fits = matches!(&*surface, Surface::Ready(d) if d.w == w && d.h == h);
-            if !fits {
-                match Dib::new(w, h) {
-                    Ok(d) => *surface = Surface::Ready(d),
-                    Err(_) => return false,
-                }
-            }
-            let Surface::Ready(dib) = &*surface else { return false };
-            let scene = Scene { view, layout, palette: &self.palette, scale: self.scale, icons, preview: content };
-            if self.renderer.draw(dib, &scene, damage).is_err() {
-                // A software target has no device to lose; a failure here is a
-                // transient error. Force a full repaint next time.
-                self.drawn = None;
-                return false;
+        let scene = Scene { view, layout, palette: &self.palette, scale: self.scale, icons, preview: content };
+        let mut slot = self.shared.renderer.borrow_mut();
+        if matches!(*slot, RendererSlot::Cold) {
+            match Renderer::new() {
+                Ok(r) => *slot = RendererSlot::Warm(Box::new(r)),
+                Err(_) => return,
             }
         }
+        let RendererSlot::Warm(renderer) = &mut *slot else { return };
+        // SAFETY: GetDC/ReleaseDC pair on our own window around the draw; Direct2D
+        // only uses the DC inside `draw`. Nothing here sends messages to our
+        // window, so the renderer borrow cannot be re-entered.
+        let ok = unsafe {
+            let hdc = GetDC(Some(self.hwnd));
+            let r = renderer.draw(hdc, &scene, damage);
+            ReleaseDC(Some(self.hwnd), hdc);
+            // Hand the GDI batch to DWM now rather than at the next GDI call.
+            let _ = GdiFlush();
+            r.is_ok()
+        };
+        drop(slot);
+        if !ok {
+            // A software target has no device to lose; a failure is transient.
+            // Paint everything next time.
+            self.drawn = None;
+            return;
+        }
+        self.shared.frame.set(FrameState::Valid);
         let first = layout.visible.start;
         self.drawn = Some(Drawn {
             view: view.clone(),
@@ -302,7 +322,6 @@ impl SwitcherWindow {
             icons: (0..layout.rows.len()).map(|i| view.rows.get(first + i).map_or(0, |r| icon_id(icons, &r.app_key))).collect(),
             sel_icon: view.selected.and_then(|i| view.rows.get(i)).map_or(0, |r| icon_id(icons, &r.app_key)),
         });
-        true
     }
 
     fn set_cloak(&self, on: bool) {
@@ -315,30 +334,31 @@ impl SwitcherWindow {
     /// no enumeration, no icon loading, no allocation-heavy work.
     pub fn show<I: IconLookup + ?Sized>(&mut self, view: &ViewModel, icons: &I) {
         let t0 = now_qpc();
-        // SAFETY: killing our own timer (no-op if not armed).
-        let _ = unsafe { KillTimer(Some(self.hwnd), window::TIMER_RELEASE_SURFACE) };
+        self.perf.show_private_bytes[0] = private_bytes();
         self.refresh_palette();
         let (wa, scale) = self.target_monitor();
         self.work_area = wa;
-        if scale != self.scale {
-            self.scale = scale;
-            let _ = self.renderer.set_scale(scale);
-        }
+        self.scale = scale;
+        // SAFETY: cancelling our own cool-down timer (no-op if not armed).
+        let _ = unsafe { KillTimer(Some(self.hwnd), window::TIMER_COOL_DOWN) };
         let layout = self.compute(view, wa, scale);
-        let full = [Rect::new(0, 0, layout.window.w, layout.window.h)];
-        self.render(view, &layout, icons, &full);
-        self.preview.place(layout.preview);
         let win = layout.window;
-        *self.shared.layout.borrow_mut() = layout;
+        let full = [Rect::new(0, 0, win.w, win.h)];
+        self.preview.place(layout.preview);
+        *self.shared.layout.borrow_mut() = layout.clone();
         window::park_pointer(&self.shared);
-        // Cloaked while it is resized and painted so DWM never composes a stale frame.
+        // Cloaked while it is resized and painted, so DWM never composes a stale
+        // or half-drawn frame; the first frame anyone sees is complete.
         self.set_cloak(true);
         // SAFETY: our own window; plain value arguments.
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), win.x, win.y, win.w, win.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-            let _ = UpdateWindow(self.hwnd);
         }
+        self.perf.show_private_bytes[1] = private_bytes();
+        self.render(view, &layout, icons, &full);
+        self.perf.show_private_bytes[2] = private_bytes();
+        // SAFETY: our own window. Everything was just drawn; no WM_PAINT needed.
+        let _ = unsafe { ValidateRect(Some(self.hwnd), None) };
         self.set_cloak(false);
         self.visibility = Visibility::Shown;
         let us = self.us_since(t0);
@@ -360,20 +380,23 @@ impl SwitcherWindow {
         if damage.is_empty() {
             return;
         }
-        self.render(view, &layout, icons, &damage);
-        self.preview.place(layout.preview);
         let win = layout.window;
-        *self.shared.layout.borrow_mut() = layout;
-        // SAFETY: our own window; rect pointers are live locals.
-        unsafe {
-            if resized {
+        if resized {
+            // SAFETY: our own window; plain value arguments.
+            unsafe {
                 let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), win.x, win.y, win.w, win.h, SWP_NOACTIVATE);
             }
-            for r in &damage {
-                let rc = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
-                let _ = InvalidateRect(Some(self.hwnd), Some(&rc), false);
-            }
-            let _ = UpdateWindow(self.hwnd);
+        }
+        self.preview.place(layout.preview);
+        *self.shared.layout.borrow_mut() = layout.clone();
+        let tr = now_qpc();
+        self.render(view, &layout, icons, &damage);
+        let rus = self.us_since(tr);
+        push_sample(&mut self.perf.render_us, rus);
+        self.perf.last_damage_rects = damage.len();
+        if resized {
+            // SAFETY: our own window.
+            let _ = unsafe { ValidateRect(Some(self.hwnd), None) };
         }
         let area: i64 = damage.iter().map(|r| r.w as i64 * r.h as i64).sum();
         self.perf.last_damage_fraction = area as f32 / (win.w as f32 * win.h as f32).max(1.0);
@@ -385,6 +408,9 @@ impl SwitcherWindow {
     fn damage<I: IconLookup + ?Sized>(&self, view: &ViewModel, layout: &Layout, icons: &I) -> Vec<Rect> {
         let full = vec![Rect::new(0, 0, layout.window.w, layout.window.h)];
         let Some(d) = &self.drawn else { return full };
+        if self.shared.frame.get() == FrameState::Lost {
+            return full;
+        }
         if d.layout.window.w != layout.window.w
             || d.layout.window.h != layout.window.h
             || d.layout.visible != layout.visible
@@ -414,27 +440,45 @@ impl SwitcherWindow {
         let old_sel = old.selected.and_then(|i| old.rows.get(i));
         let new_sel = new.selected.and_then(|i| new.rows.get(i));
         let sel_icon = new_sel.map_or(0, |r| icon_id(icons, &r.app_key));
-        if old_sel != new_sel
-            || d.preview != self.preview.content(layout.preview)
-            || d.layout.preview != layout.preview
-            || d.sel_icon != sel_icon
-        {
-            out.push(layout.preview_area);
+        let content = self.preview.content(layout.preview);
+        if old_sel != new_sel || d.preview != content || d.layout.preview != layout.preview || d.sel_icon != sel_icon {
+            match (d.preview, content) {
+                // Live to live: the thumbnail covers its own rectangle, so only the
+                // caption, the new frame ring and what the old frame left uncovered
+                // need pixels. This keeps a selection change to a few thin strips.
+                (PreviewContent::Live(a), PreviewContent::Live(b)) => {
+                    let s = self.scale;
+                    let area = layout.preview_area;
+                    out.push(Rect::new(area.x, area.y, area.w, (layout::dip::CAPTION_H * s).round() as i32));
+                    let ring = (6.0 * s).ceil() as i32;
+                    if a != b {
+                        out.extend(subtract(grow(b, ring), b));
+                        out.extend(subtract(grow(a, ring), b));
+                    }
+                }
+                _ => out.push(layout.preview_area),
+            }
         }
-        out
+        merge_stacked(out)
     }
 
-    /// Hides the window (releases nothing now; the pixel surface is released a
-    /// few seconds later if the switcher is not shown again).
+    /// Hides the window and gives back its pixel memory: the window is shrunk to
+    /// 1x1 while hidden so the redirection surface Windows keeps for it (about
+    /// 4 bytes per pixel of the switcher, ~5 MB at 1620x783) is released.
+    /// `show` sets the real size again before painting.
     pub fn hide(&mut self) {
         // SAFETY: our own window; plain value arguments.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
-            SetTimer(Some(self.hwnd), window::TIMER_RELEASE_SURFACE, window::SURFACE_KEEP_MS, None);
+            let _ = SetWindowPos(self.hwnd, None, 0, 0, 1, 1, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOREDRAW);
         }
         self.visibility = Visibility::Hidden;
         self.drawn = None;
-        self.renderer.trim();
+        if let RendererSlot::Warm(r) = &mut *self.shared.renderer.borrow_mut() {
+            r.trim();
+        }
+        // SAFETY: arming a one-shot timer on our own window.
+        unsafe { SetTimer(Some(self.hwnd), window::TIMER_COOL_DOWN, window::RENDERER_KEEP_MS, None) };
     }
 
     /// Points the live DWM thumbnail at `target`, or removes it.
@@ -454,6 +498,49 @@ impl SwitcherWindow {
         self.shared.palette.set(PaletteState::Stale);
         self.refresh_palette();
     }
+}
+
+/// Merges rectangles of the same column that touch or overlap vertically (two
+/// neighbouring rows become one band), so each frame needs fewer draw passes.
+fn merge_stacked(mut v: Vec<Rect>) -> Vec<Rect> {
+    v.sort_by_key(|r| (r.x, r.w, r.y));
+    let mut out: Vec<Rect> = Vec::with_capacity(v.len());
+    for r in v {
+        match out.last_mut() {
+            Some(l) if l.x == r.x && l.w == r.w && r.y <= l.bottom() => {
+                let bottom = l.bottom().max(r.bottom());
+                l.h = bottom - l.y;
+            }
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+fn grow(r: Rect, by: i32) -> Rect {
+    Rect::new(r.x - by, r.y - by, r.w + 2 * by, r.h + 2 * by)
+}
+
+/// `a` minus `b`, as up to four rectangles.
+fn subtract(a: Rect, b: Rect) -> Vec<Rect> {
+    if !renderer::intersects(a, b) {
+        return vec![a];
+    }
+    let mut out = Vec::with_capacity(4);
+    if b.y > a.y {
+        out.push(Rect::new(a.x, a.y, a.w, b.y - a.y));
+    }
+    if b.bottom() < a.bottom() {
+        out.push(Rect::new(a.x, b.bottom(), a.w, a.bottom() - b.bottom()));
+    }
+    let (top, bottom) = (a.y.max(b.y), a.bottom().min(b.bottom()));
+    if b.x > a.x {
+        out.push(Rect::new(a.x, top, b.x - a.x, bottom - top));
+    }
+    if b.right() < a.right() {
+        out.push(Rect::new(b.right(), top, a.right() - b.right(), bottom - top));
+    }
+    out
 }
 
 impl Drop for SwitcherWindow {

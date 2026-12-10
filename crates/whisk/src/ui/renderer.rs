@@ -1,14 +1,15 @@
 //! Direct2D + DirectWrite drawing of the list, search field, icons and highlight. Owner: ui.
 //!
 //! Rendering path (chosen by measurement, numbers in docs/ARCHITECTURE.md): a
-//! software `ID2D1DCRenderTarget` draws into a 32-bit premultiplied DIB section
-//! selected into a memory DC (the [`Surface`]); `WM_PAINT` copies the damaged
-//! rectangles to the window with `BitBlt`. No Direct3D device is created, so
-//! there is no device to lose and no tens of MB of driver memory. DWM adds the
-//! acrylic blur, the shadow, the rounded corners and the live thumbnail itself.
-//!
-//! The surface exists only while it is useful: it is created on show and released
-//! a few seconds after hide (see `window.rs`), so the idle process holds no pixels.
+//! software `ID2D1DCRenderTarget` (32-bit premultiplied) draws one horizontal
+//! band at a time into a small DIB section (the [`BandBuffer`], at most
+//! [`BAND_BYTES`]), and each band is `BitBlt`-ed to the window. The window keeps
+//! no full-size pixel buffer of its own: DWM's redirection surface already holds
+//! the last frame, so only damaged rectangles are drawn. Binding the render
+//! target to the window DC directly was measured and rejected: it reads the
+//! redirection surface back on every bind and was 2-3x slower. No Direct3D device is created, so there is no device to lose
+//! and no tens of MB of driver memory. DWM adds the acrylic blur, the shadow,
+//! the rounded corners and the live thumbnail in its own process.
 
 use std::collections::HashMap;
 
@@ -20,7 +21,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
     D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget,
@@ -36,8 +37,8 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, HBITMAP, HDC, HGDIOBJ, SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, HBITMAP, HDC, HGDIOBJ, SRCCOPY, SelectObject,
 };
 use windows::core::{PCWSTR, w};
 
@@ -71,6 +72,9 @@ mod m {
 /// minimised-window card at full size.
 pub const ICON_REQUEST_DIP: f32 = m::CARD_ICON;
 
+/// Upper bound of one band's pixels (the DC render target's internal buffer).
+pub const BAND_BYTES: i32 = 1 << 20;
+
 const FONT_TEXT: PCWSTR = w!("Segoe UI Variable Text");
 const FONT_DISPLAY: PCWSTR = w!("Segoe UI Variable Display");
 const FONT_SMALL: PCWSTR = w!("Segoe UI Variable Small");
@@ -78,22 +82,23 @@ const FONT_ICONS: PCWSTR = w!("Segoe Fluent Icons");
 const GLYPH_SEARCH: &str = "\u{E721}";
 const GLYPH_MINIMIZED: &str = "\u{E921}";
 
-/// The 32-bit premultiplied pixel buffer the renderer draws into.
-pub struct Dib {
+/// A small top-down 32-bit DIB section selected into a memory DC: the scratch
+/// buffer one band is rasterised into before it is copied to the window.
+pub struct BandBuffer {
     dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
-    pub w: i32,
-    pub h: i32,
+    w: i32,
+    h: i32,
 }
 
-impl Dib {
-    pub fn new(w: i32, h: i32) -> windows::core::Result<Dib> {
+impl BandBuffer {
+    fn new(w: i32, h: i32) -> windows::core::Result<BandBuffer> {
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w.max(1),
-                biHeight: -h.max(1), // top-down
+                biWidth: w,
+                biHeight: -h, // top-down
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -117,33 +122,21 @@ impl Dib {
                 }
             };
             let old = SelectObject(dc, bitmap.into());
-            Ok(Dib { dc, bitmap, old, w: w.max(1), h: h.max(1) })
+            Ok(BandBuffer { dc, bitmap, old, w, h })
         }
-    }
-
-    pub fn dc(&self) -> HDC {
-        self.dc
     }
 }
 
-impl Drop for Dib {
+impl Drop for BandBuffer {
     fn drop(&mut self) {
         // SAFETY: restores the DC's original bitmap, then deletes the objects this
-        // struct created exactly once.
+        // struct created, exactly once.
         unsafe {
             SelectObject(self.dc, self.old);
             let _ = DeleteObject(self.bitmap.into());
             let _ = DeleteDC(self.dc);
         }
     }
-}
-
-/// The pixel buffer's lifecycle.
-pub enum Surface {
-    /// No pixels held (idle).
-    Released,
-    /// Pixels of the last frame, ready to be painted or updated.
-    Ready(Dib),
 }
 
 /// What the preview column shows besides the DWM thumbnail.
@@ -185,14 +178,47 @@ struct Formats {
     big_letter: IDWriteTextFormat,
 }
 
+/// The render target and the resources bound to it.
+struct Dev {
+    target: ID2D1DCRenderTarget,
+    brush: ID2D1SolidColorBrush,
+    match_brush: ID2D1SolidColorBrush,
+}
+
+impl Dev {
+    fn new(d2d: &ID2D1Factory) -> windows::core::Result<Dev> {
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            // 96 DPI: one D2D unit is one physical pixel; layout is already physical.
+            dpiX: 96.0,
+            dpiY: 96.0,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        // SAFETY: COM calls on a live factory with live local arguments.
+        unsafe {
+            let target = d2d.CreateDCRenderTarget(&props)?;
+            // ClearType needs an opaque background; we draw over a translucent backdrop.
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let white = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+            let brush = target.CreateSolidColorBrush(&white, None)?;
+            let match_brush = target.CreateSolidColorBrush(&white, None)?;
+            Ok(Dev { target, brush, match_brush })
+        }
+    }
+}
+
 /// Owner of all Direct2D / DirectWrite objects. UI thread only.
 pub struct Renderer {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
-    target: ID2D1DCRenderTarget,
-    brush: ID2D1SolidColorBrush,
-    match_brush: ID2D1SolidColorBrush,
+    /// Render target and its resources; created on the first draw of a session
+    /// and dropped on hide (see [`Renderer::trim`]).
+    dev: Option<Dev>,
     formats: Option<Formats>,
+    /// Scratch buffer for one band; dropped while hidden.
+    band: Option<BandBuffer>,
     /// Device bitmaps of icons, keyed by app key; the pointer identifies the
     /// icon-cache pixels they were made from, so a re-rendered icon is noticed.
     icon_bitmaps: HashMap<String, (usize, ID2D1Bitmap)>,
@@ -239,27 +265,20 @@ impl Renderer {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             // The shared factory reuses the system font cache service (less private memory).
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                // 96 DPI: one D2D unit is one physical pixel; layout is already physical.
-                dpiX: 96.0,
-                dpiY: 96.0,
-                usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-            };
-            let target = d2d.CreateDCRenderTarget(&props)?;
-            // ClearType needs an opaque background; we draw over a translucent backdrop.
-            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let white = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
-            let brush = target.CreateSolidColorBrush(&white, None)?;
-            let match_brush = target.CreateSolidColorBrush(&white, None)?;
-            Ok(Renderer { d2d, dwrite, target, brush, match_brush, formats: None, icon_bitmaps: HashMap::new() })
+            Ok(Renderer { d2d, dwrite, dev: None, formats: None, band: None, icon_bitmaps: HashMap::new() })
         }
     }
 
-    /// Drops per-session caches (called when the surface is released).
+    fn d(&self) -> &Dev {
+        self.dev.as_ref().expect("render target exists while drawing")
+    }
+
+    /// Drops per-session memory (render target, band buffer, icon bitmaps);
+    /// called on hide. Measured: the software rasteriser behind the render target
+    /// holds about 8 MB once it has drawn, and releasing it gives that back.
     pub fn trim(&mut self) {
+        self.dev = None;
+        self.band = None;
         self.icon_bitmaps.clear();
     }
 
@@ -316,25 +335,51 @@ impl Renderer {
         Ok(())
     }
 
-    /// Draws `damage` (client rectangles) of the scene into `dib`.
-    pub fn draw<I: IconLookup + ?Sized>(&mut self, dib: &Dib, scene: &Scene<'_, I>, damage: &[Rect]) -> windows::core::Result<()> {
-        if self.formats.is_none() {
-            self.set_scale(scene.scale)?;
+    /// Draws `damage` (client rectangles) of the scene onto `hdc` (the window's DC).
+    pub fn draw<I: IconLookup + ?Sized>(&mut self, hdc: HDC, scene: &Scene<'_, I>, damage: &[Rect]) -> windows::core::Result<()> {
+        self.set_scale(scene.scale)?;
+        if self.dev.is_none() {
+            self.dev = Some(Dev::new(&self.d2d)?);
         }
-        let full = RECT { left: 0, top: 0, right: dib.w, bottom: dib.h };
-        // SAFETY: the DIB's DC stays valid for the whole draw (we hold &Dib); every
-        // pointer passed to Direct2D is a live local.
-        unsafe {
-            self.target.BindDC(dib.dc, &full)?;
-            self.target.BeginDraw();
-            self.target.SetTransform(&Matrix3x2::identity());
-            for &clip in damage {
-                self.target.PushAxisAlignedClip(&rf(clip), D2D1_ANTIALIAS_MODE_ALIASED);
-                self.target.Clear(Some(&scene.palette.tint));
-                self.draw_clip(scene, clip)?;
-                self.target.PopAxisAlignedClip();
+        let max_w = damage.iter().map(|d| d.w).max().unwrap_or(0);
+        if max_w <= 0 {
+            return Ok(());
+        }
+        let band_h = (BAND_BYTES / (max_w * 4)).max(16);
+        if self.band.as_ref().is_none_or(|b| b.w < max_w || b.h < band_h.min(scene.layout.window.h.max(1))) {
+            self.band = None; // free the old one first
+            self.band = Some(BandBuffer::new(max_w, band_h.min(scene.layout.window.h.max(1)))?);
+        }
+        let (bw, bh) = self.band.as_ref().map(|b| (b.w, b.h)).unwrap_or_default();
+        for &d in damage {
+            if d.w <= 0 || d.h <= 0 {
+                continue;
             }
-            self.target.EndDraw(None, None)
+            let mut y = d.y;
+            while y < d.bottom() {
+                let band = Rect::new(d.x, y, d.w.min(bw), bh.min(d.bottom() - y));
+                self.draw_band(hdc, scene, band)?;
+                y = band.bottom();
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_band<I: IconLookup + ?Sized>(&mut self, hdc: HDC, scene: &Scene<'_, I>, band: Rect) -> windows::core::Result<()> {
+        let Some(buf_dc) = self.band.as_ref().map(|b| b.dc) else { return Ok(()) };
+        let bound = RECT { left: 0, top: 0, right: band.w, bottom: band.h };
+        // SAFETY: both DCs are live for the duration of the draw; every pointer
+        // passed to Direct2D and GDI is a live local.
+        unsafe {
+            self.d().target.BindDC(buf_dc, &bound)?;
+            self.d().target.BeginDraw();
+            // Client coordinates in, band-relative pixels out.
+            self.d().target.SetTransform(&Matrix3x2::translation(-band.x as f32, -band.y as f32));
+            self.d().target.Clear(Some(&scene.palette.tint));
+            let drawn = self.draw_clip(scene, band);
+            self.d().target.EndDraw(None, None)?;
+            drawn?;
+            BitBlt(hdc, band.x, band.y, band.w, band.h, Some(buf_dc), 0, 0, SRCCOPY)
         }
     }
 
@@ -363,24 +408,24 @@ impl Renderer {
     fn fill(&self, r: D2D_RECT_F, c: Color) {
         // SAFETY: live brush and target; plain value arguments.
         unsafe {
-            self.brush.SetColor(&c);
-            self.target.FillRectangle(&r, &self.brush);
+            self.d().brush.SetColor(&c);
+            self.d().target.FillRectangle(&r, &self.d().brush);
         }
     }
 
     fn fill_round(&self, r: D2D_RECT_F, radius: f32, c: Color) {
         // SAFETY: as above.
         unsafe {
-            self.brush.SetColor(&c);
-            self.target.FillRoundedRectangle(&rounded(r, radius), &self.brush);
+            self.d().brush.SetColor(&c);
+            self.d().target.FillRoundedRectangle(&rounded(r, radius), &self.d().brush);
         }
     }
 
     fn stroke_round(&self, r: D2D_RECT_F, radius: f32, c: Color, width: f32) {
         // SAFETY: as above.
         unsafe {
-            self.brush.SetColor(&c);
-            self.target.DrawRoundedRectangle(&rounded(r, radius), &self.brush, width, None);
+            self.d().brush.SetColor(&c);
+            self.d().target.DrawRoundedRectangle(&rounded(r, radius), &self.d().brush, width, None);
         }
     }
 
@@ -388,8 +433,8 @@ impl Renderer {
         let s = utf16(s);
         // SAFETY: live objects; `s` and `r` outlive the call.
         unsafe {
-            self.brush.SetColor(&c);
-            self.target.DrawText(&s, format, &r, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            self.d().brush.SetColor(&c);
+            self.d().target.DrawText(&s, format, &r, &self.d().brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
         }
     }
 
@@ -405,17 +450,17 @@ impl Renderer {
         // clamped to the string.
         unsafe {
             let layout = self.dwrite.CreateTextLayout(&u, format, (r.right - r.left).max(0.0), (r.bottom - r.top).max(0.0))?;
-            self.match_brush.SetColor(&hl);
+            self.d().match_brush.SetColor(&hl);
             for rg in ranges {
                 let (a, b) = (map[rg.start.min(s.len())], map[rg.end.min(s.len())]);
                 if b > a {
                     let tr = DWRITE_TEXT_RANGE { startPosition: a, length: b - a };
-                    layout.SetDrawingEffect(&self.match_brush, tr)?;
+                    layout.SetDrawingEffect(&self.d().match_brush, tr)?;
                     layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, tr)?;
                 }
             }
-            self.brush.SetColor(&c);
-            self.target.DrawTextLayout(Vector2 { x: r.left, y: r.top }, &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            self.d().brush.SetColor(&c);
+            self.d().target.DrawTextLayout(Vector2 { x: r.left, y: r.top }, &layout, &self.d().brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         Ok(())
     }
@@ -439,7 +484,7 @@ impl Renderer {
         if let Some(bmp) = self.icon_bitmap(sc.icons, app_key)? {
             // SAFETY: live bitmap and target; `r` outlives the call.
             unsafe {
-                self.target.DrawBitmap(&bmp, Some(&r), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                self.d().target.DrawBitmap(&bmp, Some(&r), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             }
             return Ok(());
         }
@@ -472,7 +517,7 @@ impl Renderer {
         // SAFETY: the pixel buffer holds size*size*4 bytes (checked above) and
         // outlives the call; Direct2D copies it.
         let bmp = unsafe {
-            self.target.CreateBitmap(
+            self.d().target.CreateBitmap(
                 D2D_SIZE_U { width: icon.size, height: icon.size },
                 Some(icon.pixels.as_ptr() as _),
                 icon.size * 4,
