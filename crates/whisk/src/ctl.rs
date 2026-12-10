@@ -75,7 +75,10 @@ pub const UI_TIMEOUT_MS: u32 = 2000;
 const REQUEST_TIMEOUT_MS: u32 = 2000;
 /// How long the client waits for a reply (UI timeout plus slack).
 const CLIENT_TIMEOUT_MS: u32 = UI_TIMEOUT_MS + 3000;
+/// Longest request line the server accepts.
 const MAX_LINE: usize = 512;
+/// Longest reply the client accepts (`state` with many rows is several KB).
+const MAX_REPLY: usize = 1 << 20;
 
 /// A request for the UI thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -545,7 +548,7 @@ impl Drop for Event {
     }
 }
 
-fn read_line(h: HANDLE, ev: &Event, timeout_ms: u32, stop: Option<HANDLE>) -> Result<String, String> {
+fn read_line(h: HANDLE, ev: &Event, timeout_ms: u32, stop: Option<HANDLE>, max_len: usize) -> Result<String, String> {
     let mut line = Vec::new();
     let mut buf = [0u8; 256];
     loop {
@@ -559,8 +562,8 @@ fn read_line(h: HANDLE, ev: &Event, timeout_ms: u32, stop: Option<HANDLE>) -> Re
                 if line.contains(&b'\n') {
                     break;
                 }
-                if line.len() > MAX_LINE {
-                    return Err("request too long".into());
+                if line.len() > max_len {
+                    return Err("line too long".into());
                 }
             }
             Io::TimedOut => return Err("timed out".into()),
@@ -659,7 +662,7 @@ impl PipeThread {
     }
 
     fn serve_one(&mut self, ev: &Event) {
-        let reply = match read_line(self.pipe, ev, REQUEST_TIMEOUT_MS, Some(self.stop)) {
+        let reply = match read_line(self.pipe, ev, REQUEST_TIMEOUT_MS, Some(self.stop), MAX_LINE) {
             Ok(line) => match parse_wire(&line) {
                 Wire::Ui(req) => self.ask_ui(req),
                 Wire::Ping => format!("{{\"ok\":true,\"pong\":true,\"pid\":{}}}", std::process::id()),
@@ -675,7 +678,7 @@ impl PipeThread {
         }
         // Wait (bounded) for the client to read and hang up, so disconnecting
         // cannot discard a reply that is still in the pipe buffer.
-        let _ = read_line(self.pipe, ev, 500, None);
+        let _ = read_line(self.pipe, ev, 500, None, MAX_LINE);
     }
 
     fn ask_ui(&mut self, req: CtlRequest) -> String {
@@ -746,7 +749,7 @@ pub fn request(instance: &str, line: &str) -> Result<String, ClientError> {
         let mut data = line.trim().as_bytes().to_vec();
         data.push(b'\n');
         write_all(h, &ev, &data, 1000).map_err(ClientError::Io)?;
-        let reply = read_line(h, &ev, CLIENT_TIMEOUT_MS, None).map_err(ClientError::Io)?;
+        let reply = read_line(h, &ev, CLIENT_TIMEOUT_MS, None, MAX_REPLY).map_err(ClientError::Io)?;
         if reply.is_empty() { Err(ClientError::Io("empty reply".into())) } else { Ok(reply) }
     })();
     // SAFETY: our client handle.

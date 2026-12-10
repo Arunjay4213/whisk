@@ -180,6 +180,9 @@ impl App {
             self.execute(effect);
         }
         let after = self.switcher.phase();
+        if before != after {
+            log(&format!("session {before:?} -> {after:?} on {cmd:?} from {source:?}"));
+        }
         if before != Phase::Hidden && after == Phase::Hidden {
             bench::probe::session_ended();
             if matches!(source, CommandSource::Mouse | CommandSource::Control) {
@@ -362,6 +365,7 @@ impl App {
 
     /// Tears everything down in reverse startup order. The keyboard goes first.
     fn shutdown(self, winevent_hooks: Option<WinEventHooks>) {
+        log(&format!("shutting down; hook {}", hook::stats().to_json()));
         let App { keyboard, ctl, shell, icons, window, cache, .. } = self;
         if let Keyboard::Hooked(h) = keyboard {
             h.stop();

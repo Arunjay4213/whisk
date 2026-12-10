@@ -216,9 +216,15 @@ sc_minimized_restore() {
 sc_handle_cycles() {
   check "open a helper window" open_testwins "WkCycle-$RUN_ID" 1 || return 0
   "$TW" ctl "$INST" --repeat 10 show next cancel >/dev/null 2>&1   # warm caches first
+  # Compare at rest: while the renderer is warm (8 s after a hide) private
+  # bytes jitter by about 2 MB from Direct2D's own allocations, which hides
+  # nothing and proves nothing. After the cool-down a leak would still show.
+  local cool="${E2E_COOL_DOWN_S:-9}"
   local b a r
+  sleep "$cool"
   b="$(ctl state)"
   r="$("$TW" ctl "$INST" --repeat 500 show next cancel 2>/dev/null | tr -d '\r')"
+  sleep "$cool"
   a="$(ctl state)"
   printf '%s\n%s\n%s\n' "$b" "$r" "$a" >"$RESULTS/handle-cycles.json"
   local d
@@ -234,9 +240,19 @@ sc_handle_cycles() {
 sc_idle_cpu() {
   local pid; pid="$(state_field .pid)"
   sleep 3
-  local ms="${E2E_IDLE_MS:-60000}" r
-  r="$(tw cpu "$pid" --ms "$ms")"
-  local st; st="$(ctl state)"
+  local ms="${E2E_IDLE_MS:-60000}" r st c0 c1 try
+  # The hook is live on the user's desktop: if the user presses Alt+Tab during
+  # the window, Whisk does real work and the window is not idle. Detect that
+  # from the hook's command counter and measure again (up to 3 windows).
+  for try in 1 2 3; do
+    c0="$(state_field .hook.commands_posted)"
+    r="$(tw cpu "$pid" --ms "$ms")"
+    st="$(ctl state)"
+    c1="$(jget .hook.commands_posted <<<"$st")"
+    [ "$c0" = "$c1" ] && break
+    note "window $try not idle: the user used Alt+Tab ($((c1 - c0)) hook commands); measuring again"
+  done
+  [ "$c0" = "$c1" ] || { note "SKIP: the desktop was never idle for a full window"; return 0; }
   note "cpu over $(jget .wall_ms <<<"$r") ms: $(jget .cpu_ms <<<"$r") ms ($(jget .cpu_percent_of_one_core <<<"$r")% of one core); private=$(jget .memory.private_bytes <<<"$st")"
   check "idle CPU under 0.05% of one core" test "$(jq '.cpu_percent_of_one_core < 0.05' <<<"$r")" = true
   check "still hidden" test "$(jget .phase <<<"$st")" = hidden
