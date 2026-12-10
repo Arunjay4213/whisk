@@ -215,7 +215,11 @@ sc_minimized_restore() {
 
 sc_handle_cycles() {
   check "open a helper window" open_testwins "WkCycle-$RUN_ID" 1 || return 0
-  "$TW" ctl "$INST" --repeat 10 show next cancel >/dev/null 2>&1   # warm caches first
+  # Warm up with a full 500 cycles: at rest, private bytes rise once by about
+  # 0.4 MB over the first few hundred cycles (heap and Direct2D high-water
+  # mark) and are then flat (measured 2026-12-10: +442 KB, +12 KB, +70 KB, -57 KB
+  # per 500 cycles). The measured 500 cycles then show only real growth.
+  "$TW" ctl "$INST" --repeat "${E2E_WARM_CYCLES:-500}" show next cancel >/dev/null 2>&1
   # Compare at rest: while the renderer is warm (8 s after a hide) private
   # bytes jitter by about 2 MB from Direct2D's own allocations, which hides
   # nothing and proves nothing. After the cool-down a leak would still show.

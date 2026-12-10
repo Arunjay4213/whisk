@@ -63,6 +63,10 @@ State is explicit everywhere: named enum states and named transitions, never com
   `KeySource::OwnInjection` (Whisk's own `SendInput`, tagged with `OWN_INJECTION_TAG` in `dwExtraInfo`) always passes and never changes state.
   Other injected input is accepted by default (`InjectedPolicy::Accept`) so remappers and e2e tests work.
   `KeyFilter::resync()` recovers if the OS dropped events (hook timeout).
+  Every key is in one of three named states, `HeldKey::{Released, DownPassed, DownSwallowed}`, kept in two fixed 256-bit sets (no allocation).
+  A key's first down decides its class; its auto-repeats and its up keep that class.
+  Commit, Cancel and CloseSelected never repeat (holding Q closes one window); Tab, arrows, Backspace and characters do.
+  Additions: `MENU_MASK_VK` (0xE8) and `KeyVerdict::needs_menu_mask()` (the hook thread injects vkE8 when a session opens so the Alt release never opens an app's menu bar), `resync_keys(is_down)`, `end_session()` (the UI ended a session by itself), `reset(mods)` (session lock, hung-UI bypass; returns Cancel if a session was open), `held()`, `all_released()`, `config()`, `set_config()`.
   **Close key decision:** Q closes by default as specified, which means Q cannot be typed into the filter; `close_key = "delete"` in config frees Q for typing.
   Type-to-filter characters are mapped with a US layout table (`printable_char`); other text keys are swallowed but produce no command.
 - `switcher`: `Switcher` with `Phase::{Hidden, Pending, Visible}`, fed `handle(Command, &[WindowInfo])`, returns `Vec<Effect>`.
@@ -73,6 +77,9 @@ State is explicit everywhere: named enum states and named transitions, never com
 - `search`: `rank(query, &[WindowInfo]) -> Vec<Match>`; case-insensitive, substring above fuzzy, word starts above mid-word, stable on ties.
 - `layout`: `compute(&LayoutInput) -> Layout` from (work area, DPI scale, row count, scroll, preview source size, metrics) to the window, list, search field, row rects, preview area and the aspect-fitted preview; `scroll_to_show` and `aspect_fit` helpers are implemented.
 - `config`: `Config` with defaults; `parse(text) -> (Config, Vec<ConfigWarning>)` never fails.
+  `parse_onto(text, last_good)` is what reloads use: a missing key gets its default, a key with a bad value keeps its last good value, so a typo while editing never silently resets a setting.
+  `monitor` defaults to `foreground` (the monitor of the active window), as the brief asks.
+  `Config::switcher_config()`, `key_filter_config()` and `layout_metrics()` feed the switcher, the hook thread and the layout.
   Keys: `show_delay_ms`, `theme` (auto/dark/light), `monitor` (cursor/foreground/primary), `list_width`, `row_height`, `max_rows`, `animation`, `close_key` (q/delete), `same_app_key` (backtick or `vk:0xNN`).
   No TOML crate: a flat subset parser lives in core to keep the exe small.
 
@@ -86,17 +93,18 @@ Additions the foundation made beyond the original brief, and why:
 
 | Owner key | Files |
 |---|---|
-| integrator | `crates/whisk/src/main.rs`, `app.rs`, `crates/whisk-core/src/switcher.rs`, `view.rs` |
-| input | `hook.rs`, `activate.rs`, `crates/whisk-core/src/keyfilter.rs` |
+| integrator | `crates/whisk/src/main.rs`, `app.rs`, `msg.rs` |
+| core | `crates/whisk-core/src/{keyfilter,switcher,view,search}.rs`, `crates/whisk-core/tests/` |
+| input | `hook.rs`, `activate.rs`, `crates/whisk/examples/input_e2e.rs` |
 | winlist | `winlist.rs`, `winevents.rs` |
-| icons | `icons.rs` |
-| ui | `crates/whisk/src/ui/`, `crates/whisk-core/src/search.rs`, `layout.rs` |
-| shell | `crates/whisk/src/shell/`, `build.rs`, `whisk.manifest`, `crates/whisk-core/src/config.rs`, `tools/install.ps1` |
+| icons | `icons.rs`, `icons/pixels.rs` |
+| ui | `crates/whisk/src/ui/`, `crates/whisk-core/src/layout.rs` |
+| shell | `crates/whisk/src/shell/`, `build.rs`, `whisk.manifest`, `crates/whisk-core/src/config.rs`, `tools/install.ps1`, `tools/make_icon.py` |
 | testkit | `ctl.rs`, `bench.rs`, `crates/whisk-testwin/`, `tools/e2e/` |
 | foundation (frozen) | `Cargo.toml`, `.cargo/config.toml`, `msg.rs`, `crates/whisk-core/src/model.rs`, `command.rs`, `lib.rs` |
 
-Every stub that is not implemented yet is `unimplemented!("<name> (owner: <key>)")`, so a grep shows what is left.
-`main.rs` carries `#![allow(dead_code, unused_variables)]` until all modules are wired; the integrator removes it at the end.
+Merge decisions (integration, 2026-12-10): where two owners changed the same core file, `keyfilter.rs`, `switcher.rs` and `search.rs` come from core (input's `reset` was re-added on top), `config.rs` from shell (core's `switcher_config` added), and `layout.rs` from ui, because the renderer is built on its caption strip, `dip` constants and `preview_box`.
+No `unimplemented!` stub is left. Modules that expose diagnostics or test entry points carry `#[allow(dead_code)]` on their `mod` line in `main.rs`; the rest of the binary is warning-free under clippy.
 If you need a new `windows` crate feature, add it to `crates/whisk/Cargo.toml` and mention it in your report (the integrator resolves merge conflicts there).
 
 ## Command line
@@ -104,14 +112,18 @@ If you need a new `windows` crate feature, add it to `crates/whisk/Cargo.toml` a
 ```
 whisk.exe [--instance NAME]                         run the switcher
 whisk.exe ctl <show|next|prev|commit|cancel|quit|state> [--instance NAME]
-whisk.exe --demo [--instance NAME] [--exit-after MS]  show the UI without the keyboard hook
+whisk.exe --demo [--instance NAME] [--exit-after MS]  the real app without hook or tray; opens at once
 whisk.exe --dump-windows                            print the window list as JSON
+whisk.exe --dump-icons DIR                          write every open app's icons, a contact sheet and an index to DIR
 whisk.exe --bench [--instance NAME]                 run the latency benchmark, print JSON
 whisk.exe --version
 ```
 
 `--instance` namespaces the single-instance mutex (`Local\Whisk-<instance>`), the control pipe (`\\.\pipe\whisk-<instance>`) and the log file (`%LOCALAPPDATA%\Whisk\logs\<instance>.log`).
-`--exit-after MS` makes any long-running mode exit by itself (tests); the foundation `--demo` defaults to 2000 ms.
+`--exit-after MS` makes any long-running mode exit by itself (tests).
+`--demo` runs the real pipeline (window cache, icons, switcher, control pipe) without the keyboard hook and tray, opens the switcher at once, and exits when the session ends or after `--exit-after` (default 5000 ms).
+With `WHISK_UI_DEMO=1` it runs the ui owner's rendering harness instead (`ui/demo.rs`, knobs documented there).
+`ctl` also accepts `cmd <command>` (`char:X`, `close`, `first`, `last`, `same-app`, `backspace`, `hover:N`, `click:N`, `open-reverse`, `windows-changed`), `ping` and `probe ...` (see `ctl.rs`).
 The exe uses the GUI subsystem (no console flash); CLI modes attach to the parent console when there is no stdout (`shell/console.rs`).
 
 ## Toolchain
@@ -206,3 +218,46 @@ Findings that shaped the design:
   Neighbouring rows merge into one band.
 - Translucent acrylic (`DWMSBT_TRANSIENTWINDOW` with glass margins) is set, but the switcher never activates, so DWM draws its inactive fallback colour and the background looks solid.
   Forcing `WM_NCACTIVATE(TRUE)` did not change that. Not solved.
+
+## Integration (integrator, 2026-12-10)
+
+### Messages
+
+All ids are in `msg.rs`.
+Reserved ranges: `WM_APP + 1..=7` (foundation), `WM_APP + 0x20..=0x2F` shell (`WM_WHISK_SHELL` +0x20 to the router, `WM_WHISK_CONFIG_DIRTY` +0x21 to the shell window), `WM_APP + 0x40..=0x4F` private thread messages of the hook thread (session opened, set config, end session).
+WinEvent ids `0x7FFF_0001` (`EVENT_WHISK_RESYNC`) and `0x7FFF_0002` (`EVENT_WHISK_NAMES_READY`) travel inside `WM_WHISK_WINEVENT` with `wParam` = 0.
+The router is message-only, so it never receives broadcasts: the tray, `TaskbarCreated` and the second-instance signal live in the shell's hidden top-level window (class `WhiskShell`, title `Whisk-<instance>`).
+
+### Startup and shutdown (`app.rs`)
+
+Logging and the panic hook, the single-instance mutex, config, the router window, the hidden switcher window, the window cache (one enumeration, about 7 ms), the icon cache (prewarmed for every listed app), the WinEvent hooks, the tray, the control pipe, and last the keyboard hook thread.
+Shutdown runs in reverse and stops the keyboard hook first.
+The hook thread registers its hook with `shell::panic`, so a crash unhooks before anything else.
+
+### Routing
+
+One function, `App::dispatch(cmd, source)`, takes every command: from the hook (`Keyboard`), the switcher window's mouse handling (`Mouse`), the control pipe (`Control`), and the show timer and list changes (`Internal`).
+Before an Open from Hidden it calls `WindowCache::revalidate()` (titles, minimised state; 26-70 us).
+It runs the switcher's effects in the order given: Show (set visible rows from the layout, paint, `bench::probe::frame_presented`), Redraw, Hide, SetPreview, Activate (`activate::activate_window`, failures logged), Close (`WM_CLOSE`), StartShowTimer (one fixed router timer id).
+When a session ends because of the mouse or the control pipe, the hook thread is told (`HookThread::end_session`) so Tab and letters are not swallowed while Alt is still held.
+Every `WM_WHISK_COMMAND` is acknowledged with `hook::ack_command()`, which keeps the hook's hung-UI fallback armed.
+Pause from the tray stops the hook thread (Alt+Tab goes to Windows); Resume starts it again.
+A config change is applied to the hook thread, the switcher and the window without a restart.
+Every session transition is logged (`session Hidden -> Visible on Open from Keyboard`).
+
+### Measured on the laptop (release build, 2026-12-10)
+
+| What | Result |
+|---|---|
+| Exe | 799,232 bytes, PE machine 0xAA64 |
+| Ctl `show` to frame presented (200 runs) | p50 16.6 ms, p95 17.2 ms, max 29.2 ms |
+| Injected Alt+Tab key to frame presented (200 runs) | p95 20.0 ms (hook callback to frame: p95 19.9 ms) |
+| Selection change to frame presented | p95 8.4 ms |
+| Idle private bytes after startup | 8.0 MB (6 windows) to 11.0 MB (9 windows) |
+| Idle private bytes after shows and the 8 s renderer cool-down | 10.9-13.4 MB (about 6 MB of it is the shell's icon extraction; a run without icons rests at 5.9 MB) |
+| Idle CPU over 60 s (no Alt+Tab pressed) | 0.000 ms |
+| 500 show/next/cancel cycles after a 500-cycle warm-up, compared at rest | GDI 0, USER 0, kernel 0, private bytes +120 KB; flat over 2,000 cycles |
+| Hook callback | p50 about 1 us, p99 22-51 us |
+
+The e2e suite (`tools/e2e/run.sh`) passes all 18 scenarios.
+The idle CPU scenario re-measures if the user presses Alt+Tab during the window (the hook is live on the real desktop), and the handle-cycle scenario warms up with 500 cycles and compares memory after the renderer cool-down, because a warm Direct2D renderer jitters by about 2 MB and the heap reaches its high-water mark once (+0.4 MB) in the first few hundred cycles.
