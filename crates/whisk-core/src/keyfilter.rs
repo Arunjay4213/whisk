@@ -431,6 +431,27 @@ impl KeyFilter {
         was
     }
 
+    /// Forgets everything and starts over from the given real modifier state:
+    /// no session, no held or swallowed keys. Used when the OS stops delivering
+    /// events for a while (session lock, secure desktop) or when the hook thread
+    /// hands Alt+Tab back to Windows. Returns `Command::Cancel` if a session
+    /// was open, so the UI closes without switching.
+    pub fn reset(&mut self, mods: Modifiers) -> Option<Command> {
+        let was = self.state;
+        *self = KeyFilter::new(self.config);
+        for (m, real) in [
+            (ModifierKey::Alt, mods.alt),
+            (ModifierKey::Shift, mods.shift),
+            (ModifierKey::Ctrl, mods.ctrl),
+            (ModifierKey::Win, mods.win),
+        ] {
+            if real {
+                self.passed.insert(m.generic());
+            }
+        }
+        (was == FilterState::Session).then_some(Command::Cancel)
+    }
+
     fn end_if_alt_released(&mut self) -> Option<Command> {
         if self.state == FilterState::Session && !self.group_held(ModifierKey::Alt) {
             self.state = FilterState::Idle;
@@ -580,6 +601,22 @@ mod tests {
         up(f, vk::TAB);
     }
     const COMMIT_PASS: KeyVerdict = KeyVerdict { swallow: false, command: Some(Command::Commit) };
+
+    #[test]
+    fn reset_cancels_open_session_and_forgets_held_keys() {
+        let mut f = KeyFilter::new(KeyFilterConfig::default());
+        let ev = |vk, direction| KeyEvent { vk, direction, source: KeySource::Physical };
+        f.on_key(ev(vk::LMENU, KeyDirection::Down));
+        assert_eq!(f.on_key(ev(vk::TAB, KeyDirection::Down)).command, Some(Command::Open { reverse: false }));
+        f.on_key(ev(vk::KEY_A, KeyDirection::Down));
+        assert_eq!(f.reset(Modifiers::default()), Some(Command::Cancel));
+        assert_eq!(f.state(), FilterState::Idle);
+        assert!(!f.modifiers().alt);
+        assert!(f.all_released());
+        assert_eq!(f.on_key(ev(vk::KEY_A, KeyDirection::Up)), KeyVerdict::PASS);
+        assert_eq!(f.reset(Modifiers { alt: true, ..Modifiers::default() }), None);
+        assert!(f.modifiers().alt);
+    }
 
     #[test]
     fn alt_tab_opens_and_alt_release_commits() {
