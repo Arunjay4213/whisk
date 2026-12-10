@@ -81,13 +81,16 @@ pub struct Cli {
     pub exit_after_ms: Option<u32>,
     /// Output folder for `--dump-icons`.
     pub dump_dir: Option<String>,
+    /// `--config PATH`: read and watch this config file instead of
+    /// `%APPDATA%\Whisk\config.toml` (tests, so they never touch the user's file).
+    pub config_path: Option<String>,
 }
 
 pub const USAGE: &str = "\
 whisk - fast Alt+Tab replacement
 
 USAGE:
-  whisk.exe [--instance NAME]              run the switcher
+  whisk.exe [--instance NAME] [--config PATH]  run the switcher
   whisk.exe ctl <show|next|prev|commit|cancel|quit|state> [--instance NAME]
   whisk.exe --demo [--exit-after MS]       show the UI without the keyboard hook
   whisk.exe --dump-windows                 print the window list as JSON
@@ -101,7 +104,8 @@ fn valid_instance(s: &str) -> bool {
 }
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String> {
-    let mut cli = Cli { mode: Mode::Run, instance: "default".to_owned(), exit_after_ms: None, dump_dir: None };
+    let mut cli =
+        Cli { mode: Mode::Run, instance: "default".to_owned(), exit_after_ms: None, dump_dir: None, config_path: None };
     let mut mode_set = false;
     let mut set_mode = |cli: &mut Cli, m: Mode| -> Result<(), String> {
         if mode_set {
@@ -134,6 +138,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String
                     return Err(format!("invalid instance name '{v}'"));
                 }
                 cli.instance = v;
+            }
+            "--config" => {
+                let v = it.next().ok_or("--config needs a file path")?;
+                cli.config_path = Some(v);
             }
             "--exit-after" => {
                 let v = it.next().ok_or("--exit-after needs milliseconds")?;

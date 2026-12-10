@@ -13,7 +13,9 @@
 
 KEY="${WHISK_KEY:-testkit}"
 INST="${WHISK_INSTANCE:-$KEY}"
-DEV="${WHISK_DEV_DIR:-/mnt/c/Users/arunj/AppData/Local/Whisk/dev/$KEY}"
+# shellcheck source=../devpaths.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../devpaths.sh"
+DEV="${WHISK_DEV_DIR:-$(whisk_dev_root)/$KEY}"
 WHISK="$DEV/whisk.exe"
 TW="$DEV/whisk-testwin.exe"
 LOCK=/tmp/whisk-desktop.lock
@@ -79,7 +81,8 @@ start_whisk() {
   if [ "$(ctl state | jget .ok)" = true ]; then
     log "instance $INST already running; quitting it first"; stop_whisk
   fi
-  "$WHISK" --instance "$INST" >"$RESULTS/whisk-$INST.out" 2>&1 &
+  # A config file of our own, so a test never creates, reads or edits the user's.
+  "$WHISK" --instance "$INST" --config "$(wslpath -w "$DEV")\\e2e-config.toml" >"$RESULTS/whisk-$INST.out" 2>&1 &
   WHISK_STARTED=1
   local i
   for i in $(seq 1 150); do

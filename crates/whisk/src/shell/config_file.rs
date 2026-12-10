@@ -25,9 +25,21 @@ use super::paths::wide;
 /// Files bigger than this are not read (a config is a few hundred bytes).
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 
-/// Path of the config file.
+/// `--config PATH`, set once at startup before anything reads the config.
+static OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Use this file instead of the default (from `--config`). Call before the
+/// first [`load`]; later calls are ignored.
+pub fn set_path_override(path: PathBuf) {
+    let _ = OVERRIDE.set(path);
+}
+
+/// Path of the config file: the `--config` override, or `%APPDATA%\Whisk\config.toml`.
 pub fn path() -> PathBuf {
-    super::paths::roaming_dir().join("config.toml")
+    match OVERRIDE.get() {
+        Some(p) => p.clone(),
+        None => super::paths::roaming_dir().join("config.toml"),
+    }
 }
 
 /// What reading the file produced.
@@ -113,7 +125,7 @@ pub struct Watcher {
 
 impl Watcher {
     pub fn start(target: HWND, message: u32) -> windows::core::Result<Watcher> {
-        let dir = super::paths::roaming_dir();
+        let dir = path().parent().map(PathBuf::from).unwrap_or_else(super::paths::roaming_dir);
         let _ = std::fs::create_dir_all(&dir);
         let dir_w = wide(&dir);
         // SAFETY: `dir_w` is a live null-terminated path; the returned handles are

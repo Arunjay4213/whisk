@@ -167,6 +167,47 @@ sc_type_to_filter() {
   check "typed filter via keys + Alt release lands on Zephyr" tw wait-fg "$z" --timeout 1500
 }
 
+# Ctrl+Alt+Tab sticky session, driven through the keyboard hook with injected keys.
+sc_sticky() {
+  setup3 sticky || return 0
+  local p0 p1; p0=$(state_field .hook.commands_posted)
+  tw keys ctrl+ alt+ tab alt- ctrl- >/dev/null
+  check "Ctrl+Alt+Tab opens a sticky switcher" wait_state 1000 '.phase == "sticky"'
+  sleep 0.2
+  check "it stays open after every key is released" test "$(phase)" = sticky
+  check "the original window C keeps the foreground" test "$(fg_hwnd)" = "$C"
+  check "opens on MRU #1 (B)" test "$(sel)" = "$B"
+  tw keys down >/dev/null
+  check "Down moves to A" wait_state 800 ".selected_id == $A"
+  tw keys up >/dev/null
+  check "Up moves back to B" wait_state 800 ".selected_id == $B"
+  tw keys tab >/dev/null
+  check "Tab moves to A" wait_state 800 ".selected_id == $A"
+  tw keys text:wkt >/dev/null
+  check "typing with no modifier held filters" wait_state 800 '.query == "wkt"'
+  check "typing selects a helper other than the current window" test "$(sel)" != "$C"
+  shot sticky-filter >/dev/null
+  tw keys bs bs bs >/dev/null
+  check "Backspace empties the query" wait_state 800 '.query == ""'
+  tw keys esc >/dev/null
+  check "Esc closes" wait_state 800 '.phase == "hidden"'
+  sleep 0.1
+  check "C still foreground after Esc" test "$(fg_hwnd)" = "$C"
+  tw keys ctrl+ alt+ tab alt- ctrl- >/dev/null
+  check "sticky again" wait_state 1000 '.phase == "sticky"'
+  tw keys down enter >/dev/null
+  check "Enter switches to the selected window A" tw wait-fg "$A" --timeout 1500
+  check "hidden after Enter" wait_state 800 '.phase == "hidden"'
+  # A held session is modal: Alt+F4 must not close the window under the switcher.
+  tw keys alt+ tab f4 esc alt- >/dev/null
+  sleep 0.3
+  check "Alt+F4 during a held session did not close A" test "$(fg_hwnd)" = "$A"
+  p1=$(state_field .hook.commands_posted)
+  note "hook commands posted: $p0 -> $p1"
+  check "the tested instance's hook handled the keys (>= 16 commands)" test "$((p1 - p0))" -ge 16
+  return 0
+}
+
 sc_close_selected() {
   setup3 close || return 0
   ctl show >/dev/null; ctl next >/dev/null
@@ -288,6 +329,7 @@ SCENARIOS=(
   "cancel_restores:app-desktop:sc_cancel"
   "quick_tap:app-desktop:sc_quick_tap"
   "type_to_filter:app-desktop:sc_type_to_filter"
+  "sticky_session:app-desktop:sc_sticky"
   "close_selected:app-desktop:sc_close_selected"
   "live_update:app-desktop:sc_live_update"
   "minimized_restore:app-desktop:sc_minimized_restore"

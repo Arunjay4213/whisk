@@ -109,7 +109,7 @@ const USAGE: &str = "\
 whisk-testwin open --title NAME [--count N] [--exit-after MS] [--no-activate]
 whisk-testwin list | fg | wait-fg HWND [--timeout MS] | activate HWND
 whisk-testwin close HWND|--pid PID | minimize HWND
-whisk-testwin keys SPEC..   (alt+ alt- shift+ shift- ctrl+ ctrl- tab esc enter del bs up down home end grave
+whisk-testwin keys SPEC..   (alt+ alt- shift+ shift- ctrl+ ctrl- tab esc enter del bs up down home end grave f4 pgup pgdn
                              a..z 0..9 text:abc sleep:MS gap:MS; held modifiers are released at the end)
 whisk-testwin procs NAME | cpu PID [--ms MS] | shot PATH.png | ctl INSTANCE LINE.. | ctl INSTANCE --repeat N LINE..";
 
@@ -590,6 +590,9 @@ fn vk_for(name: &str) -> Option<u16> {
         "end" => 0x23,
         "grave" => 0xC0,
         "space" => 0x20,
+        "f4" => 0x73,
+        "pgup" => 0x21,
+        "pgdn" => 0x22,
         s if s.len() == 1 => {
             let c = s.as_bytes()[0].to_ascii_uppercase();
             if c.is_ascii_alphanumeric() { c as u16 } else { return None }

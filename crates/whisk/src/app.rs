@@ -617,6 +617,9 @@ pub fn run_demo(cli: &Cli) -> ExitCode {
 }
 
 fn run_mode(cli: &Cli, mode: RunMode) -> ExitCode {
+    if let Some(p) = &cli.config_path {
+        shell::config_file::set_path_override(std::path::PathBuf::from(p));
+    }
     logging::init(&cli.instance);
     shell::panic::install(&cli.instance);
     let guard = match single_instance::acquire(&cli.instance) {
