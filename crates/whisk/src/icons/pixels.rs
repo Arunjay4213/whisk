@@ -422,7 +422,7 @@ mod tests {
         p[(2 * 8 + 3) * 4 + 3] = 255;
         p[(5 * 8 + 6) * 4 + 3] = 255;
         assert_eq!(opaque_bounds(&p, 8, 8, 0), Some((3, 2, 7, 6)));
-        assert_eq!(opaque_bounds(&vec![0u8; 16], 2, 2, 0), None);
+        assert_eq!(opaque_bounds(&[0u8; 16], 2, 2, 0), None);
     }
 
     #[test]

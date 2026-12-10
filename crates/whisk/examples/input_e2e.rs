@@ -25,8 +25,23 @@
 mod activate;
 #[path = "../src/hook.rs"]
 mod hook;
+#[allow(unused_imports)] // msg.rs re-exports shell ids this harness does not use
 #[path = "../src/msg.rs"]
 mod msg;
+
+/// Stand-ins for the app modules `hook.rs` and `msg.rs` reach into; this
+/// harness has no tray, no panic handler and no latency probe.
+mod bench {
+    pub mod probe {
+        pub fn hook_open_key() {}
+    }
+}
+mod shell {
+    pub const WM_WHISK_SHELL: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x20;
+    pub mod panic {
+        pub fn register_keyboard_hook(_hook: Option<windows::Win32::UI::WindowsAndMessaging::HHOOK>) {}
+    }
+}
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command as Proc, Stdio};
