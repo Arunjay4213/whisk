@@ -38,7 +38,7 @@ Measured on a Snapdragon X Elite laptop (Windows 11 build 26300, one 2560x1440 d
 | Alt+Tab keypress to switcher on screen (p95) | 29 ms (36 runs, measured while the laptop was busy; the command-to-screen part alone: p95 17.2 ms over 200 runs) |
 | Selection change to screen (p95, 200 runs) | 11.5 ms |
 | Memory when idle right after start (private bytes, 6 windows open) | 8.8 MB |
-| Memory at rest 10 s after the switcher closes (private bytes, 6 to 7 windows) | 12.7 MB |
+| Memory at rest 10 s after the switcher closes (private bytes, 6 to 7 windows) | 12.7 to 13.2 MB |
 | CPU when idle (60 s) | 0 |
 | Handle growth over 500 open/close cycles | 0 |
 | Executable size | 816 KB |
