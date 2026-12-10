@@ -9,6 +9,7 @@
 //! | From    | Command                           | To      | Effects                                   |
 //! |---------|-----------------------------------|---------|-------------------------------------------|
 //! | Hidden  | Open, delay = 0                   | Visible | SetPreview(sel), Show                     |
+//! | Hidden  | OpenSticky (any delay)            | Sticky  | SetPreview(sel), Show                     |
 //! | Hidden  | Open, delay > 0                   | Pending | StartShowTimer(delay)                     |
 //! | Pending | ShowDelayElapsed                  | Visible | SetPreview(sel), Show                     |
 //! | Pending | Next/Prev/...                     | Pending | (selection moves, nothing drawn)          |
@@ -19,8 +20,16 @@
 //! | Visible | CloseSelected                     | Visible | Close(sel)  (list updates via WindowsChanged) |
 //! | Hidden  | anything else                     | Hidden  | none                                      |
 //!
+//! `Sticky` behaves like `Visible` for every command (navigation, typing,
+//! Hover, Click, CloseSelected, Commit, Cancel); it differs only in how it is
+//! entered (Ctrl+Alt+Tab, shown at once whatever the show delay) and in that
+//! the keyboard side keeps it open after every key is released.
+//!
 //! Open selects index 1 (the previous window), or the last window when
-//! `reverse`, or index 0 when only one window exists.
+//! `reverse`, or index 0 when only one window exists. When the foreground
+//! window is not row 0 (the desktop, the taskbar or a tool window is in front,
+//! see [`Switcher::set_foreground_first`]) Open selects index 0 instead, so a
+//! quick tap returns to the most recently used window, as in Windows.
 //!
 //! Further rules (all named steps in `handle`, all unit-tested):
 //!
@@ -32,10 +41,15 @@
 //!   Pending** only reveals it and closes nothing: never close a window the
 //!   user has not seen selected. SameAppNext moves the selection without
 //!   revealing.
-//! * **Filtering**: a Char re-ranks and selects the best match (row 0). A
-//!   Backspace re-ranks and keeps the selected window if it is still listed,
-//!   else selects row 0. An empty result gives `selected = None`; Commit then
-//!   only hides.
+//! * **Filtering**: a Char re-ranks and selects the best match (row 0),
+//!   except that the window that was in the foreground at Open is skipped when
+//!   another match has the same score (typing an app name should reach its
+//!   other window, not the one you are in). A Backspace re-ranks and keeps the
+//!   selected window if it is still listed, else selects row 0; a Backspace
+//!   that empties the query restores the default selection of Open. An empty
+//!   result gives `selected = None`; Commit then only hides.
+//! * **PageUp / PageDown** move by the number of visible rows minus one and
+//!   stop at the ends (no wrap).
 //! * **WindowsChanged during a session** keeps the session's order stable:
 //!   windows still open keep their position (with fresh titles), closed ones
 //!   drop out, new ones are appended in MRU order. The selected window stays
@@ -85,6 +99,16 @@ pub enum Phase {
     Pending,
     /// Session open and the window is on screen.
     Visible,
+    /// Sticky session (Ctrl+Alt+Tab): the window is on screen and stays there
+    /// after the keys are released, until Enter, Esc, a click or the UI ends it.
+    Sticky,
+}
+
+impl Phase {
+    /// `true` when the switcher window is on screen (Visible or Sticky).
+    pub const fn is_shown(self) -> bool {
+        matches!(self, Phase::Visible | Phase::Sticky)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +133,11 @@ pub struct Switcher {
     visible_rows: usize,
     /// Window the DWM thumbnail currently shows (what the last SetPreview said).
     previewed: Option<WindowId>,
+    /// Whether the window list's row 0 is the foreground window (set by the
+    /// app before each Open; see [`Switcher::set_foreground_first`]).
+    foreground_first: bool,
+    /// The foreground window at Open, when it is listed (row 0 then).
+    origin: Option<WindowId>,
 }
 
 impl Switcher {
@@ -123,7 +152,16 @@ impl Switcher {
             scroll: 0,
             visible_rows: usize::MAX,
             previewed: None,
+            foreground_first: true,
+            origin: None,
         }
+    }
+
+    /// Tell the switcher whether row 0 of the list the next Open receives is
+    /// the foreground window. It is not when the desktop, the taskbar or an
+    /// unlisted tool window is in front; Open then selects row 0.
+    pub fn set_foreground_first(&mut self, yes: bool) {
+        self.foreground_first = yes;
     }
 
     pub fn phase(&self) -> Phase {
@@ -166,33 +204,38 @@ impl Switcher {
     pub fn handle(&mut self, cmd: Command, windows: &[WindowInfo]) -> Vec<Effect> {
         let mut fx = Vec::new();
         match (self.phase, cmd) {
-            (Phase::Hidden, Command::Open { reverse }) => self.open(reverse, windows, &mut fx),
+            (Phase::Hidden, Command::Open { reverse }) => self.open(reverse, OpenKind::Held, windows, &mut fx),
+            (Phase::Hidden, Command::OpenSticky { reverse }) => self.open(reverse, OpenKind::Sticky, windows, &mut fx),
             (Phase::Hidden, _) => {}
-            (_, Command::Open { reverse }) => self.step(if reverse { Step::Prev } else { Step::Next }, &mut fx),
-            (Phase::Pending, Command::ShowDelayElapsed) => self.reveal(&mut fx),
-            (Phase::Visible, Command::ShowDelayElapsed) => {}
+            (_, Command::Open { reverse } | Command::OpenSticky { reverse }) => {
+                self.step(if reverse { Step::Prev } else { Step::Next }, &mut fx)
+            }
+            (Phase::Pending, Command::ShowDelayElapsed) => self.reveal(Phase::Visible, &mut fx),
+            (Phase::Visible | Phase::Sticky, Command::ShowDelayElapsed) => {}
             (_, Command::Commit) => self.commit(windows, &mut fx),
             (_, Command::Cancel) => self.close_session(&mut fx),
             (_, Command::Next) => self.step(Step::Next, &mut fx),
             (_, Command::Prev) => self.step(Step::Prev, &mut fx),
             (_, Command::First) => self.step(Step::First, &mut fx),
             (_, Command::Last) => self.step(Step::Last, &mut fx),
+            (_, Command::PageUp) => self.step(Step::PageUp, &mut fx),
+            (_, Command::PageDown) => self.step(Step::PageDown, &mut fx),
             (_, Command::SameAppNext) => self.same_app_next(&mut fx),
             (_, Command::Char(c)) => self.type_char(c, &mut fx),
             (_, Command::Backspace) => self.backspace(&mut fx),
-            (Phase::Pending, Command::CloseSelected) => self.reveal(&mut fx),
-            (Phase::Visible, Command::CloseSelected) => {
+            (Phase::Pending, Command::CloseSelected) => self.reveal(Phase::Visible, &mut fx),
+            (Phase::Visible | Phase::Sticky, Command::CloseSelected) => {
                 if let Some(id) = self.selected_id() {
                     fx.push(Effect::Close(id));
                 }
             }
             (Phase::Pending, Command::Hover(_) | Command::Click(_)) => {}
-            (Phase::Visible, Command::Hover(n)) => {
+            (Phase::Visible | Phase::Sticky, Command::Hover(n)) => {
                 if n < self.matches.len() {
                     self.select(Some(n), &mut fx);
                 }
             }
-            (Phase::Visible, Command::Click(n)) => {
+            (Phase::Visible | Phase::Sticky, Command::Click(n)) => {
                 if n < self.matches.len() {
                     self.select(Some(n), &mut fx);
                     fx.clear(); // the session ends right away; no intermediate preview/redraw
@@ -232,33 +275,42 @@ impl Switcher {
 
     // ---- named transitions -------------------------------------------------
 
-    /// Hidden -> Pending or Visible.
-    fn open(&mut self, reverse: bool, windows: &[WindowInfo], fx: &mut Vec<Effect>) {
+    /// Hidden -> Pending, Visible or Sticky.
+    fn open(&mut self, reverse: bool, kind: OpenKind, windows: &[WindowInfo], fx: &mut Vec<Effect>) {
         self.windows.clear();
         self.windows.extend_from_slice(windows);
         self.query.clear();
         self.matches = search::rank("", &self.windows);
         self.scroll = 0;
         self.previewed = None;
-        let n = self.matches.len();
-        self.selected = match n {
-            0 => None,
-            1 => Some(0),
-            _ if reverse => Some(n - 1),
-            _ => Some(1),
-        };
+        self.origin = if self.foreground_first { self.windows.first().map(|w| w.id) } else { None };
+        self.selected = self.default_selection(reverse);
         self.fix_scroll();
-        if self.config.show_delay_ms == 0 {
-            self.reveal(fx);
-        } else {
-            self.phase = Phase::Pending;
-            fx.push(Effect::StartShowTimer { delay_ms: self.config.show_delay_ms });
+        match kind {
+            OpenKind::Sticky => self.reveal(Phase::Sticky, fx),
+            OpenKind::Held if self.config.show_delay_ms == 0 => self.reveal(Phase::Visible, fx),
+            OpenKind::Held => {
+                self.phase = Phase::Pending;
+                fx.push(Effect::StartShowTimer { delay_ms: self.config.show_delay_ms });
+            }
         }
     }
 
-    /// Pending -> Visible (also used by the instant open).
-    fn reveal(&mut self, fx: &mut Vec<Effect>) {
-        self.phase = Phase::Visible;
+    /// Selection Open makes over the unfiltered list.
+    fn default_selection(&self, reverse: bool) -> Option<usize> {
+        let n = self.matches.len();
+        match n {
+            0 => None,
+            1 => Some(0),
+            _ if reverse => Some(n - 1),
+            _ if self.origin.is_some() => Some(1),
+            _ => Some(0),
+        }
+    }
+
+    /// Pending -> Visible, or Hidden -> Visible/Sticky (the instant opens).
+    fn reveal(&mut self, to: Phase, fx: &mut Vec<Effect>) {
+        self.phase = to;
         self.previewed = self.selected_id();
         fx.push(Effect::SetPreview(self.previewed));
         fx.push(Effect::Show);
@@ -275,7 +327,7 @@ impl Switcher {
 
     /// Pending/Visible -> Hidden without activating anything.
     fn close_session(&mut self, fx: &mut Vec<Effect>) {
-        if self.phase == Phase::Visible {
+        if self.phase.is_shown() {
             fx.push(Effect::Hide);
             fx.push(Effect::SetPreview(None));
         }
@@ -286,6 +338,7 @@ impl Switcher {
         self.query.clear();
         self.scroll = 0;
         self.previewed = None;
+        self.origin = None;
     }
 
     fn step(&mut self, step: Step, fx: &mut Vec<Effect>) {
@@ -299,6 +352,8 @@ impl Switcher {
             Step::Prev => (cur + n - 1) % n,
             Step::First => 0,
             Step::Last => n - 1,
+            Step::PageUp => cur.saturating_sub(self.page()),
+            Step::PageDown => (cur + self.page()).min(n - 1),
         };
         self.select(Some(next), fx);
     }
@@ -313,11 +368,27 @@ impl Switcher {
         }
     }
 
+    /// Rows one PageUp/PageDown moves: the visible rows minus one, at least 1.
+    fn page(&self) -> usize {
+        self.visible_rows.min(self.matches.len()).saturating_sub(1).max(1)
+    }
+
     fn type_char(&mut self, c: char, fx: &mut Vec<Effect>) {
         self.query.push(c);
         self.rerank();
-        let first = if self.matches.is_empty() { None } else { Some(0) };
-        self.filter_changed(first, fx);
+        let best = self.best_match();
+        self.filter_changed(best, fx);
+    }
+
+    /// Row 0 of a filtered list, or row 1 when row 0 is the window the user is
+    /// already in and row 1 scores the same.
+    fn best_match(&self) -> Option<usize> {
+        let first = self.matches.first()?;
+        let first_is_origin = self.origin.is_some() && self.windows.get(first.index).map(|w| w.id) == self.origin;
+        match self.matches.get(1) {
+            Some(second) if first_is_origin && second.score == first.score => Some(1),
+            _ => Some(0),
+        }
     }
 
     fn backspace(&mut self, fx: &mut Vec<Effect>) {
@@ -326,7 +397,11 @@ impl Switcher {
         }
         let keep = self.selected_id();
         self.rerank();
-        let sel = keep.and_then(|id| self.position_of(id)).or(if self.matches.is_empty() { None } else { Some(0) });
+        let sel = if self.query.is_empty() {
+            self.default_selection(false)
+        } else {
+            keep.and_then(|id| self.position_of(id)).or(if self.matches.is_empty() { None } else { Some(0) })
+        };
         self.filter_changed(sel, fx);
     }
 
@@ -336,8 +411,8 @@ impl Switcher {
         self.scroll = 0;
         self.fix_scroll();
         match self.phase {
-            Phase::Pending => self.reveal(fx),
-            Phase::Visible => self.emit_changed(true, fx),
+            Phase::Pending => self.reveal(Phase::Visible, fx),
+            Phase::Visible | Phase::Sticky => self.emit_changed(true, fx),
             Phase::Hidden => {}
         }
     }
@@ -369,7 +444,7 @@ impl Switcher {
             None => Some(old_sel_pos.unwrap_or(0).min(n - 1)),
         };
         self.fix_scroll();
-        if self.phase == Phase::Visible {
+        if self.phase.is_shown() {
             self.emit_changed(true, fx);
         }
     }
@@ -388,12 +463,12 @@ impl Switcher {
         let changed = sel != self.selected;
         self.selected = sel;
         self.fix_scroll();
-        if self.phase == Phase::Visible {
+        if self.phase.is_shown() {
             self.emit_changed(changed, fx);
         }
     }
 
-    /// Visible only: SetPreview if the previewed window changed, Redraw if anything changed.
+    /// Shown only: SetPreview if the previewed window changed, Redraw if anything changed.
     fn emit_changed(&mut self, redraw: bool, fx: &mut Vec<Effect>) {
         let id = self.selected_id();
         if id != self.previewed {
@@ -421,6 +496,17 @@ enum Step {
     Prev,
     First,
     Last,
+    PageUp,
+    PageDown,
+}
+
+/// How a session was opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenKind {
+    /// Alt+Tab: Alt is held; the show delay applies.
+    Held,
+    /// Ctrl+Alt+Tab: shown at once and kept open.
+    Sticky,
 }
 
 #[cfg(test)]
@@ -571,19 +657,23 @@ mod tests {
         let v = s.view();
         assert_eq!(v.query, "co");
         assert_eq!(v.total, 5);
-        assert_eq!(v.selected, Some(0));
         // "Code" app windows rank first (prefix of app name), MRU order kept between them.
         assert_eq!(v.rows[0].id, WindowId(10));
         assert_eq!(v.rows[1].id, WindowId(13));
         assert!(!v.rows[0].app_matches.is_empty());
+        // Row 0 is the window the user is in and row 1 ties with it: row 1 is selected.
+        assert_eq!(v.selected, Some(1));
+        s.handle(Command::Prev, &ws);
+        assert_eq!(s.selected_id(), id(10));
         s.handle(Command::Next, &ws);
         assert_eq!(s.selected_id(), id(13));
         // Backspace widens the list and keeps window 13 selected.
         s.handle(Command::Backspace, &ws);
         assert_eq!(s.selected_id(), id(13));
+        // Emptying the query restores Open's default selection (row 1).
         s.handle(Command::Backspace, &ws);
         assert_eq!(s.query(), "");
-        assert_eq!(s.selected_id(), id(13));
+        assert_eq!(s.selected_id(), id(11));
         assert_eq!(s.view().rows.len(), 5);
         // Backspace on an empty query: no effects.
         assert_eq!(s.handle(Command::Backspace, &ws), vec![]);
@@ -720,5 +810,85 @@ mod tests {
         assert_eq!(v.rows.len(), 1);
         assert_eq!(v.rows[0].title_matches, vec![0..3]);
         assert_eq!(v.rows[0].app_key, "outlook");
+    }
+    #[test]
+    fn filter_prefers_the_origin_window_only_when_it_scores_best() {
+        let ws = list();
+        let mut s = sw(0);
+        s.handle(Command::Open { reverse: false }, &ws);
+        // "main" matches only window 10 (the foreground one): it is selected.
+        for c in "main".chars() {
+            s.handle(Command::Char(c), &ws);
+        }
+        assert_eq!(s.selected_id(), id(10));
+        // Without a listed foreground window there is no origin to skip.
+        let mut s = sw(0);
+        s.set_foreground_first(false);
+        s.handle(Command::Open { reverse: false }, &ws);
+        s.handle(Command::Char('c'), &ws);
+        s.handle(Command::Char('o'), &ws);
+        assert_eq!(s.selected_id(), id(10));
+    }
+
+    #[test]
+    fn foreground_not_listed_selects_row_zero() {
+        let ws = list();
+        let mut s = sw(0);
+        s.set_foreground_first(false);
+        assert_eq!(s.handle(Command::Open { reverse: false }, &ws), vec![SetPreview(id(10)), Show]);
+        assert_eq!(s.handle(Command::Commit, &ws), vec![Hide, SetPreview(None), Activate(WindowId(10))]);
+        // Reverse still starts at the last row.
+        s.handle(Command::Open { reverse: true }, &ws);
+        assert_eq!(s.selected_id(), id(14));
+    }
+
+    #[test]
+    fn sticky_opens_at_once_and_behaves_like_visible() {
+        let ws = list();
+        let mut s = sw(200);
+        assert_eq!(s.handle(Command::OpenSticky { reverse: false }, &ws), vec![SetPreview(id(11)), Show]);
+        assert_eq!(s.phase(), Phase::Sticky);
+        assert!(s.phase().is_shown());
+        assert_eq!(s.handle(Command::ShowDelayElapsed, &ws), vec![]);
+        assert_eq!(s.handle(Command::Next, &ws), vec![SetPreview(id(12)), Redraw]);
+        assert_eq!(s.handle(Command::Char('o'), &ws).last(), Some(&Redraw));
+        assert_eq!(s.phase(), Phase::Sticky);
+        let other = if s.view().selected == Some(0) { 1 } else { 0 };
+        assert_eq!(s.handle(Command::Hover(other), &ws).last(), Some(&Redraw));
+        assert_eq!(s.view().selected, Some(other));
+        assert_eq!(s.handle(Command::Commit, &ws).first(), Some(&Hide));
+        assert_eq!(s.phase(), Phase::Hidden);
+        // Click commits, Cancel hides, CloseSelected closes at once.
+        s.handle(Command::OpenSticky { reverse: true }, &ws);
+        assert_eq!(s.selected_id(), id(14));
+        assert_eq!(s.handle(Command::CloseSelected, &ws), vec![Close(WindowId(14))]);
+        assert_eq!(s.handle(Command::Click(2), &ws), vec![Hide, SetPreview(None), Activate(WindowId(12))]);
+        s.handle(Command::OpenSticky { reverse: false }, &ws);
+        assert_eq!(s.handle(Command::Cancel, &ws), vec![Hide, SetPreview(None)]);
+        // A second OpenSticky while open moves like Next.
+        s.handle(Command::OpenSticky { reverse: false }, &ws);
+        s.handle(Command::OpenSticky { reverse: false }, &ws);
+        assert_eq!(s.selected_id(), id(12));
+    }
+
+    #[test]
+    fn page_up_and_down_move_by_a_page_without_wrapping() {
+        let ws: Vec<_> = (0..20).map(|i| w(i, &format!("w{i}"), "A")).collect();
+        let mut s = sw(0);
+        s.set_visible_rows(5);
+        s.handle(Command::Open { reverse: false }, &ws);
+        assert_eq!(s.view().selected, Some(1));
+        s.handle(Command::PageDown, &ws);
+        assert_eq!(s.view().selected, Some(5));
+        for _ in 0..10 {
+            s.handle(Command::PageDown, &ws);
+        }
+        assert_eq!(s.view().selected, Some(19));
+        s.handle(Command::PageUp, &ws);
+        assert_eq!(s.view().selected, Some(15));
+        for _ in 0..10 {
+            s.handle(Command::PageUp, &ws);
+        }
+        assert_eq!(s.view().selected, Some(0));
     }
 }

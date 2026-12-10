@@ -11,6 +11,9 @@
 pub enum Command {
     /// Alt+Tab (or Alt+Shift+Tab when `reverse`) pressed with no session open.
     Open { reverse: bool },
+    /// Ctrl+Alt+Tab: open a sticky session that stays open after the keys
+    /// are released (Enter switches, Esc or a click outside closes).
+    OpenSticky { reverse: bool },
     /// Select the next row (Tab, Down).
     Next,
     /// Select the previous row (Shift+Tab, Up).
@@ -19,6 +22,10 @@ pub enum Command {
     First,
     /// Select the last row (End).
     Last,
+    /// Move the selection one page up (Page Up), stopping at the first row.
+    PageUp,
+    /// Move the selection one page down (Page Down), stopping at the last row.
+    PageDown,
     /// Activate the selected window and end the session (Alt released, Enter).
     Commit,
     /// End the session without switching (Esc).
@@ -56,6 +63,9 @@ const TAG_HOVER: usize = 12;
 const TAG_CLICK: usize = 13;
 const TAG_WINDOWS_CHANGED: usize = 14;
 const TAG_SHOW_DELAY: usize = 15;
+const TAG_OPEN_STICKY: usize = 16;
+const TAG_PAGE_UP: usize = 17;
+const TAG_PAGE_DOWN: usize = 18;
 
 impl Command {
     /// Packs the command into (WPARAM, LPARAM)-sized words. Never allocates;
@@ -63,6 +73,9 @@ impl Command {
     pub const fn encode(self) -> (usize, isize) {
         match self {
             Command::Open { reverse } => (TAG_OPEN, reverse as isize),
+            Command::OpenSticky { reverse } => (TAG_OPEN_STICKY, reverse as isize),
+            Command::PageUp => (TAG_PAGE_UP, 0),
+            Command::PageDown => (TAG_PAGE_DOWN, 0),
             Command::Next => (TAG_NEXT, 0),
             Command::Prev => (TAG_PREV, 0),
             Command::First => (TAG_FIRST, 0),
@@ -84,6 +97,9 @@ impl Command {
     pub fn decode(tag: usize, arg: isize) -> Option<Command> {
         Some(match tag {
             TAG_OPEN => Command::Open { reverse: arg != 0 },
+            TAG_OPEN_STICKY => Command::OpenSticky { reverse: arg != 0 },
+            TAG_PAGE_UP => Command::PageUp,
+            TAG_PAGE_DOWN => Command::PageDown,
             TAG_NEXT => Command::Next,
             TAG_PREV => Command::Prev,
             TAG_FIRST => Command::First,
@@ -112,6 +128,10 @@ mod tests {
         let all = [
             Command::Open { reverse: false },
             Command::Open { reverse: true },
+            Command::OpenSticky { reverse: false },
+            Command::OpenSticky { reverse: true },
+            Command::PageUp,
+            Command::PageDown,
             Command::Next,
             Command::Prev,
             Command::First,

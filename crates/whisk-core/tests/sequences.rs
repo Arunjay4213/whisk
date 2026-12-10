@@ -7,8 +7,8 @@
 
 use whisk_core::command::Command;
 use whisk_core::keyfilter::{
-    FilterState, HeldKey, InjectedPolicy, KeyDirection, KeyEvent, KeyFilter, KeyFilterConfig, KeySource, Modifiers,
-    MENU_MASK_VK, vk,
+    FilterState, HeldKey, InjectedPolicy, KeyDirection, KeyEvent, KeyFilter, KeyFilterConfig, KeySource, KeyVerdict,
+    Modifiers, MENU_MASK_VK, vk,
 };
 use whisk_core::switcher::{Effect, Phase, Switcher, SwitcherConfig};
 use whisk_core::view::ViewModel;
@@ -67,6 +67,7 @@ fn random_key(r: &mut Rng) -> u16 {
         76..=77 => vk::OEM_3,
         78..=89 => r.pick(&[vk::KEY_A, vk::KEY_A + 2, vk::KEY_A + 13, vk::KEY_A + 14, vk::KEY_A + 4, vk::SPACE, vk::OEM_1]),
         90..=95 => r.pick(&[vk::UP, vk::DOWN, vk::LEFT, vk::RIGHT, vk::HOME, vk::END]),
+        96..=97 => r.pick(&[vk::PRIOR, vk::NEXT, vk::SNAPSHOT, 0xAD]),
         _ => 0x73, // F4: never a switcher key
     }
 }
@@ -178,8 +179,13 @@ impl Sim {
 
         // Session accounting.
         match v.command {
-            Some(Command::Open { .. }) => {
+            Some(Command::Open { .. } | Command::OpenSticky { .. }) => {
                 self.check(before == FilterState::Idle, "Open emitted while a session was open");
+                let sticky = matches!(v.command, Some(Command::OpenSticky { .. }));
+                self.check(
+                    self.filter.state() == if sticky { FilterState::Sticky } else { FilterState::Session },
+                    "Open kind disagrees with the filter state",
+                );
                 self.check(v.needs_menu_mask(), "Open without menu mask");
                 self.open_sessions += 1;
                 // The hook thread injects the mask after the callback: it must be invisible.
@@ -191,12 +197,12 @@ impl Sim {
                 self.check(self.filter.state() == st, "menu mask changed state");
             }
             Some(Command::Commit | Command::Cancel) => {
-                self.check(before == FilterState::Session, "Commit/Cancel emitted outside a session");
+                self.check(before.is_open(), "Commit/Cancel emitted outside a session");
                 self.open_sessions -= 1;
             }
             _ => {}
         }
-        self.check(self.open_sessions == (self.filter.state() == FilterState::Session) as i64, "session count mismatch");
+        self.check(self.open_sessions == self.filter.state().is_open() as i64, "session count mismatch");
         if self.filter.state() == FilterState::Session {
             self.check(self.filter.modifiers().alt, "session open without Alt held");
         }
@@ -244,27 +250,31 @@ impl Sim {
             }
         }
         let phase = self.switcher.phase();
-        self.check(self.shown == (phase == Phase::Visible), "shown flag disagrees with phase");
+        self.check(self.shown == phase.is_shown(), "shown flag disagrees with phase");
         if matches!(c, Command::Commit | Command::Cancel) || (matches!(c, Command::Click(_)) && phase == Phase::Hidden) {
             self.check(phase == Phase::Hidden, "Commit/Cancel left the switcher open");
         }
         let v = self.switcher.view();
         check_view(self, &v);
-        if phase == Phase::Visible {
+        if phase.is_shown() {
             self.check(self.preview == self.switcher.selected_id(), "preview is not the selected window");
         } else {
             self.check(self.preview.is_none(), "preview registered while not visible");
         }
         // Wiring rule for the integrator: when the UI ends a session itself
         // (mouse click), it tells the hook thread, which calls end_session().
-        if phase == Phase::Hidden && before != Phase::Hidden && self.filter.state() == FilterState::Session {
+        if phase == Phase::Hidden && before != Phase::Hidden && self.filter.state().is_open() {
             self.check(matches!(c, Command::Click(_)), "switcher hid on its own while the keyboard session is open");
             self.filter.end_session();
             self.open_sessions -= 1;
         }
         if self.switcher.phase() != Phase::Hidden {
-            self.check(self.filter.state() == FilterState::Session, "switcher open without a keyboard session");
+            self.check(self.filter.state().is_open(), "switcher open without a keyboard session");
         }
+        self.check(
+            (self.switcher.phase() == Phase::Sticky) == (self.filter.state() == FilterState::Sticky),
+            "sticky switcher and sticky keyboard session disagree",
+        );
     }
 
     /// One random action.
@@ -344,8 +354,10 @@ impl Sim {
                 let st = self.filter.state();
                 let mods = self.real_mods();
                 self.check(self.filter.modifiers() == mods, "filter modifiers drifted from the keyboard");
-                let c = self.filter.resync(mods);
+                let held = self.held.clone();
+                let c = self.filter.resync_keys(|k| held.contains(&k));
                 self.check(c.is_none() && self.filter.state() == st, "resync changed state without lost events");
+                self.check(self.filter.modifiers() == mods, "resync changed the modifiers without lost events");
             }
         }
     }
@@ -362,6 +374,16 @@ impl Sim {
                 }
             }
             self.key(k, KeyDirection::Up, KeySource::Physical);
+        }
+        // A sticky session outlives the keys; Esc ends it.
+        if self.filter.state() == FilterState::Sticky {
+            self.check(self.switcher.phase() == Phase::Sticky, "sticky keyboard session without a sticky switcher");
+            self.first_verdict[vk::ESCAPE as usize] = Some(true);
+            let v = self.filter.on_key(KeyEvent { vk: vk::ESCAPE, direction: KeyDirection::Down, source: KeySource::Physical });
+            self.check(v == KeyVerdict { swallow: true, command: Some(Command::Cancel) }, "Esc did not cancel a sticky session");
+            self.open_sessions -= 1;
+            self.ui(Command::Cancel);
+            self.key(vk::ESCAPE, KeyDirection::Up, KeySource::Physical);
         }
         self.check(self.filter.state() == FilterState::Idle, "session still open after all keys released");
         self.check(self.filter.modifiers() == Modifiers::default(), "a modifier is logically held after release");
@@ -427,6 +449,84 @@ fn random_sequences_instant_show() {
 #[test]
 fn random_sequences_with_show_delay() {
     run(1000..1300, 400, 150, KeyFilterConfig::default());
+}
+
+/// Ctrl+Alt+Tab sticky sessions: random keys with no modifier held, then
+/// Enter or Esc. Exactly one Open and one end per session, the switcher stays
+/// shown with nothing held, and no key is left stuck for applications.
+#[test]
+fn random_sticky_sessions() {
+    for seed in 0..2000u64 {
+        let mut r = Rng::new(seed);
+        let mut f = KeyFilter::new(KeyFilterConfig::default());
+        let mut sw = Switcher::new(SwitcherConfig { show_delay_ms: 150 });
+        let ws: Vec<_> = (0..(r.below(8) as u64)).map(|i| window(i + 1, i % 5)).collect();
+        let k = |f: &mut KeyFilter, vk, d| f.on_key(KeyEvent { vk, direction: d, source: KeySource::Physical });
+        let ctrl = r.pick(&[vk::LCONTROL, vk::RCONTROL]);
+        let alt = if ctrl == vk::RCONTROL { r.pick(&[vk::LMENU, vk::RMENU]) } else { vk::LMENU };
+        k(&mut f, ctrl, KeyDirection::Down);
+        k(&mut f, alt, KeyDirection::Down);
+        let v = k(&mut f, vk::TAB, KeyDirection::Down);
+        assert!(v.swallow && matches!(v.command, Some(Command::OpenSticky { .. })), "seed {seed}");
+        sw.handle(v.command.unwrap(), &ws);
+        assert_eq!(sw.phase(), Phase::Sticky, "seed {seed}");
+        // Release the chord in random order: nothing ends.
+        let mut ups = [vk::TAB, alt, ctrl];
+        if r.chance(50) {
+            ups.swap(0, 2);
+        }
+        for u in ups {
+            let v = k(&mut f, u, KeyDirection::Up);
+            assert!(v.command.is_none(), "seed {seed}");
+        }
+        assert_eq!(f.state(), FilterState::Sticky, "seed {seed}");
+        let mut app_down = [false; 256];
+        let mut first = [None::<bool>; 256];
+        let mut held: Vec<u16> = Vec::new();
+        for _ in 0..r.below(40) {
+            let key = r.pick(&[vk::TAB, vk::DOWN, vk::UP, vk::KEY_A, vk::KEY_Q, vk::BACK, vk::OEM_3, vk::PRIOR, 0x73, vk::LSHIFT, vk::LCONTROL, vk::KEY_A + 2]);
+            let d = if held.contains(&key) && r.chance(60) { KeyDirection::Up } else { KeyDirection::Down };
+            let v = k(&mut f, key, d);
+            let i = key as usize;
+            match d {
+                KeyDirection::Down => {
+                    if !held.contains(&key) {
+                        held.push(key);
+                        first[i] = Some(v.swallow);
+                    }
+                    assert_eq!(first[i], Some(v.swallow), "seed {seed}: repeat changed class");
+                    if !v.swallow {
+                        app_down[i] = true;
+                    }
+                }
+                KeyDirection::Up => {
+                    held.retain(|h| *h != key);
+                    assert_eq!(first[i].take(), Some(v.swallow), "seed {seed}: up differs from down");
+                    app_down[i] = false;
+                }
+            }
+            assert!(!matches!(v.command, Some(Command::Commit | Command::Cancel | Command::Open { .. } | Command::OpenSticky { .. })), "seed {seed}");
+            if let Some(c) = v.command {
+                sw.handle(c, &ws);
+            }
+            assert_eq!(sw.phase(), Phase::Sticky, "seed {seed}");
+            assert_eq!(f.state(), FilterState::Sticky, "seed {seed}");
+        }
+        for key in held.drain(..) {
+            let v = k(&mut f, key, KeyDirection::Up);
+            assert_eq!(first[key as usize].take(), Some(v.swallow), "seed {seed}");
+        }
+        let end = r.pick(&[vk::RETURN, vk::ESCAPE]);
+        let v = k(&mut f, end, KeyDirection::Down);
+        let c = v.command.unwrap();
+        assert!(v.swallow && matches!(c, Command::Commit | Command::Cancel), "seed {seed}");
+        sw.handle(c, &ws);
+        assert!(k(&mut f, end, KeyDirection::Up).swallow);
+        assert_eq!(sw.phase(), Phase::Hidden, "seed {seed}");
+        assert_eq!(f.state(), FilterState::Idle, "seed {seed}");
+        assert!(f.all_released(), "seed {seed}");
+        assert_eq!(f.modifiers(), Modifiers::default(), "seed {seed}");
+    }
 }
 
 #[test]
@@ -506,6 +606,10 @@ fn recovers_from_dropped_events() {
             }
         }
         let _ = f.resync_keys(|_| false);
+        if f.state() == FilterState::Sticky {
+            assert_eq!(f.on_key(KeyEvent { vk: vk::ESCAPE, direction: KeyDirection::Down, source: KeySource::Physical }).command, Some(Command::Cancel));
+            let _ = f.on_key(KeyEvent { vk: vk::ESCAPE, direction: KeyDirection::Up, source: KeySource::Physical });
+        }
         assert_eq!(f.state(), FilterState::Idle, "seed {seed}");
         assert!(f.all_released(), "seed {seed}");
         assert_eq!(f.modifiers(), Modifiers::default(), "seed {seed}");
