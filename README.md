@@ -2,7 +2,7 @@
 
 A native ARM64 Alt+Tab replacement for Windows 11, written in Rust.
 
-Whisk shows a list of your open windows next to one large live preview of the selected window.
+Whisk shows a list of your open windows next to one large live preview of the selected window, on a frosted-glass panel that blurs the desktop behind it (`theme = "glass"`, the default; `dark`, `light` and `auto` give a solid panel).
 It is built for Windows on ARM (Snapdragon X) and runs without emulation.
 
 Status: early.
@@ -35,12 +35,13 @@ Measured on a Snapdragon X Elite laptop (Windows 11 build 26300, one 2560x1440 d
 
 | | Result |
 |---|---|
-| Alt+Tab keypress to switcher on screen (p95, 200 runs) | 20 ms |
-| Selection change to screen (p95) | 8.4 ms |
-| Memory when idle right after start (private bytes, 6 windows open) | 8.9 MB |
+| Alt+Tab keypress to switcher on screen (p95) | 29 ms (36 runs, measured while the laptop was busy; the command-to-screen part alone: p95 17.2 ms over 200 runs) |
+| Selection change to screen (p95, 200 runs) | 11.5 ms |
+| Memory when idle right after start (private bytes, 6 windows open) | 8.8 MB |
+| Memory at rest 10 s after the switcher closes (private bytes, 6 to 7 windows) | 12.7 MB |
 | CPU when idle (60 s) | 0 |
 | Handle growth over 500 open/close cycles | 0 |
-| Executable size | 815 KB |
+| Executable size | 816 KB |
 
 ## Building
 

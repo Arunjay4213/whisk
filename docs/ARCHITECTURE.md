@@ -81,7 +81,7 @@ State is explicit everywhere: named enum states and named transitions, never com
   `parse_onto(text, last_good)` is what reloads use: a missing key gets its default, a key with a bad value keeps its last good value, so a typo while editing never silently resets a setting.
   `monitor` defaults to `foreground` (the monitor of the active window), as the brief asks.
   `Config::switcher_config()`, `key_filter_config()` and `layout_metrics()` feed the switcher, the hook thread and the layout.
-  Keys: `show_delay_ms`, `theme` (auto/dark/light), `monitor` (cursor/foreground/primary), `list_width`, `row_height`, `max_rows`, `animation`, `close_key` (q/delete), `same_app_key` (backtick or `vk:0xNN`).
+  Keys: `show_delay_ms`, `theme` (glass/auto/dark/light, default glass), `monitor` (cursor/foreground/primary), `list_width`, `row_height`, `max_rows`, `animation`, `close_key` (q/delete), `same_app_key` (backtick or `vk:0xNN`).
   No TOML crate: a flat subset parser lives in core to keep the exe small.
 
 Additions the foundation made beyond the original brief, and why:
@@ -217,8 +217,33 @@ Findings that shaped the design:
 - The redirection surface of the window is not charged to our private bytes (`SetWindowPos` to 1620x783 added 8 KB).
 - Selection changes repaint only damaged rectangles: the two rows, the preview caption, and the thin strips around the thumbnail when its frame moves.
   Neighbouring rows merge into one band.
-- Translucent acrylic (`DWMSBT_TRANSIENTWINDOW` with glass margins) is set, but the switcher never activates, so DWM draws its inactive fallback colour and the background looks solid.
-  Forcing `WM_NCACTIVATE(TRUE)` did not change that. Not solved.
+- The DWM system backdrop (`DWMSBT_TRANSIENTWINDOW`) never showed: the switcher never activates, so DWM draws its inactive fallback colour (measured (43,43,43) over a white page and over a red window alike); forcing `WM_NCACTIVATE(TRUE)` did not change that.
+  Replaced in round 1 by the glass material below.
+
+## Glass look (owner ui, round 1, measured 2026-12-10)
+
+`theme = "glass"` is the default (`auto`, `dark` and `light` are the solid panels).
+Screenshots of every case below are in `%LOCALAPPDATA%\Whisk\dev\fix-ui\shots\` (`glass_*.png`, experiments in `experiments\`).
+
+- **Blur:** the composition accent (`SetWindowCompositionAttribute`, `ACCENT_ENABLE_ACRYLICBLURBEHIND`) blurs what is behind the window whether or not the window is active, in DWM's process, at no cost to ours.
+  With `ACCENT_FLAG_GRADIENT` (2) the blur layer came out almost black for every gradient alpha from 0x01 to 0x30 (a 40 % dark tint over a white page gave (26,27,30)); with flags 0 the blurred page shows as it is ((94,95,98) under the same tint), so flags are 0 and the accent adds no tint of its own.
+  Our premultiplied pixels do all the tinting: a thin tint over the whole panel, a denser nested surface under the list and the preview card, a top sheen (gradient), a 1 px edge highlight brightest at the top-left, and a 1 px outer outline.
+  Text on the list surface, measured over a white page: title 6.2:1, app name 4.7:1, hint text 3.6:1; on the selected pill 5.1 / 4.0 / 3.1:1; over the red and dark backdrops all above 5.8:1.
+  Text on glass gets a 1 px shadow.
+  Backdrop text cannot be read through the panel.
+- **Fallback:** `Material::{Glass, Solid}`; glass becomes solid when transparency effects are off, high contrast is on, battery saver is on (re-checked on `WM_POWERBROADCAST` and `WM_SETTINGCHANGE`), or the accent call fails.
+- **Corners:** a 20 DIP panel radius was tried with a window region (`SetWindowRgn`) plus our own anti-aliased edge.
+  The accent blur ignores the region and fills the full window rectangle, so every corner showed a square patch of blurred backdrop outside the rounded shape (`experiments\r_busy.png`).
+  So the panel uses DWM's rounded corners (`DWMWCP_ROUND`, 8 DIP), which clip the blur too and add DWM's shadow, and the radii follow one scale: panel 8, nested surfaces 6, controls, selection pill and live preview 4.
+- **Rounded live preview:** a DWM thumbnail is a rectangle composed above the window's own pixels, so painted corner masks are invisible and a region would alias.
+  The thumbnail is registered on an owned popup (the preview host) exactly over the thumbnail rectangle with `DWMWCP_ROUNDSMALL`; DWM clips the window, thumbnail included, with anti-aliased rounded corners and draws a 1 px border in our colour.
+  Cost: one window (+2 USER objects, 0 GDI), no pixel memory in our process (private bytes before and after creating the hidden switcher and host: +53 KB, the same as before the host existed); placing it adds about 1.2 ms to a show.
+  The composition-visual route (DirectComposition with a rounded clip) would need the undocumented shared-thumbnail visual and a composition device, and was not tried.
+- **No refraction:** bending the backdrop like real glass needs the screen captured through the GPU, which would break the memory target, so it is not done; the look is a strong blur with a light tint, sheen and edge light.
+- **Layout:** the list drives the height (sized for the unfiltered count, so filtering never resizes the panel), with a 360 DIP minimum and a key-hint footer; the preview width follows the height; caption and thumbnail are centred as one block.
+- **Renderer lifetime:** the render target, band buffer and icon bitmaps stay alive until the cool-down timer, which also shrinks the window to 1x1; `PerfStats::show_stages_us` splits a show into layout, `SetWindowPos`, render, preview host and uncloak (first show in the harness: 6 us, 1.8 ms, 24.0 ms, 1.2 ms, 0.1 ms).
+
+Measured on the target laptop, interleaved with the main build (c9034c1) under the same conditions, real app, 6 to 7 windows: private bytes at rest 10 s after a show 12.7 MB (main 13.5 MB, two runs each); idle before any show 9.8 to 10.6 MB (main 11.1 MB); `ctl show` to frame presented p50 17.0 ms in both; harness selection repaint p50 7.2 ms (main 11.2 ms; the laptop was busier than in the measurements above, main measured 2.1 ms then).
 
 ## Integration (integrator, 2026-12-10)
 
