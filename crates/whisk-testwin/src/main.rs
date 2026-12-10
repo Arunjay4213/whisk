@@ -6,6 +6,7 @@
 //!
 //! ```text
 //! whisk-testwin open --title NAME [--count N] [--exit-after MS] [--no-activate]
+//!                    [--style plain|white|dark|busy|split] [--rect X,Y,W,H]
 //!     Opens N plain top-level windows "NAME #1".."NAME #N", each a distinct
 //!     colour, activates them in order (so #N is foreground and MRU is
 //!     #N, #N-1, ..), prints one JSON line with their HWNDs, then pumps
@@ -245,6 +246,23 @@ fn our_windows() -> Vec<HWND> {
 struct Paint {
     color: COLORREF,
     label: Vec<u16>,
+    style: Style,
+}
+
+/// Look of a test window (`--style`), for screenshots of translucent UI over
+/// known backgrounds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Style {
+    /// One saturated colour from PALETTE with a white label (default).
+    Plain,
+    /// White page with black text, like a document or web page.
+    White,
+    /// Near-black page with light text, like a dark-mode app.
+    Dark,
+    /// Colour bars and dense text: a busy desktop.
+    Busy,
+    /// Left half white page, right half saturated red.
+    Split,
 }
 
 /// Distinct, saturated colours (BGR in COLORREF).
@@ -272,7 +290,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Paint;
-                if let Some(p) = p.as_ref() {
+                if let Some(p) = p.as_ref().filter(|p| p.style != Style::Plain) {
+                    paint_styled(hwnd, hdc, p.style);
+                } else if let Some(p) = p.as_ref() {
                     let brush = CreateSolidBrush(p.color);
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
@@ -327,6 +347,72 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     }
 }
 
+/// Paints the screenshot backgrounds of [`Style`].
+///
+/// # Safety
+/// `hdc` must be the paint DC of `hwnd`, inside BeginPaint/EndPaint.
+unsafe fn paint_styled(hwnd: HWND, hdc: windows::Win32::Graphics::Gdi::HDC, style: Style) {
+    // SAFETY: GDI calls on the caller's paint DC; every object created here is
+    // selected out and deleted before returning.
+    unsafe {
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let fill = |r: RECT, c: u32| {
+            let b = CreateSolidBrush(COLORREF(c));
+            FillRect(hdc, &r, b);
+            let _ = DeleteObject(b.into());
+        };
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let font = CreateFontW(-(15 * dpi / 96), 0, 0, 0, 400, 0, 0, 0, Default::default(), Default::default(), Default::default(), Default::default(), 0, w!("Segoe UI"));
+        let old = SelectObject(hdc, font.into());
+        SetBkMode(hdc, TRANSPARENT);
+        let text_lines = |r: RECT, color: u32| {
+            SetTextColor(hdc, COLORREF(color));
+            let line_h = 22 * dpi / 96;
+            let mut y = r.top + 8;
+            let mut k = 0;
+            while y < r.bottom {
+                let mut t: Vec<u16> = format!("Line {k}: The quick brown fox jumps over the lazy dog. Whisk glass legibility test 0123456789 {k}").encode_utf16().collect();
+                let mut lr = RECT { left: r.left + 12, top: y, right: r.right, bottom: y + line_h };
+                DrawTextW(hdc, &mut t, &mut lr, DT_SINGLELINE);
+                y += line_h;
+                k += 1;
+            }
+        };
+        match style {
+            Style::White => {
+                fill(rc, 0x00ff_ffff);
+                text_lines(rc, 0x0020_2020);
+            }
+            Style::Dark => {
+                fill(rc, 0x001c_1b1b);
+                text_lines(rc, 0x00d0_d0d0);
+            }
+            Style::Split => {
+                let mid = (rc.left + rc.right) / 2;
+                fill(RECT { right: mid, ..rc }, 0x00ff_ffff);
+                text_lines(RECT { right: mid, ..rc }, 0x0020_2020);
+                fill(RECT { left: mid, ..rc }, 0x003c_3cd8);
+            }
+            Style::Busy | Style::Plain => {
+                let bar = 90 * dpi / 96;
+                let mut x = rc.left;
+                let mut i = 0;
+                while x < rc.right {
+                    fill(RECT { left: x, right: x + bar, ..rc }, PALETTE[i % PALETTE.len()] | 0x0010_1010);
+                    x += bar;
+                    i += 1;
+                }
+                let third = (rc.bottom - rc.top) / 3;
+                fill(RECT { top: rc.top + third, bottom: rc.top + 2 * third, right: (rc.left + rc.right) / 2, ..rc }, 0x00f4_f4f4);
+                text_lines(rc, 0x0000_0000);
+            }
+        }
+        SelectObject(hdc, old);
+        let _ = DeleteObject(font.into());
+    }
+}
+
 fn cmd_open(args: &[String]) -> CmdResult {
     let title = flag_value(args, "--title").ok_or_else(|| Usage("open needs --title".into()))?;
     let count: usize = flag_value(args, "--count").map_or(Ok(1), |v| parse_num(v, "--count"))?;
@@ -335,6 +421,19 @@ fn cmd_open(args: &[String]) -> CmdResult {
     }
     let exit_after: Option<u32> = flag_value(args, "--exit-after").map(|v| parse_num(v, "--exit-after")).transpose()?;
     let activate = !args.iter().any(|a| a == "--no-activate");
+    let style = match flag_value(args, "--style") {
+        None | Some("plain") => Style::Plain,
+        Some("white") => Style::White,
+        Some("dark") => Style::Dark,
+        Some("busy") => Style::Busy,
+        Some("split") => Style::Split,
+        Some(other) => return Err(Usage(format!("unknown --style '{other}'"))),
+    };
+    // --rect X,Y,W,H in logical px (default: the cascade).
+    let rect: Option<Vec<i32>> = flag_value(args, "--rect").map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect());
+    if rect.as_ref().is_some_and(|r| r.len() != 4) {
+        return Err(Usage("--rect needs X,Y,W,H".into()));
+    }
 
     // SAFETY: standard window-class registration and creation on this thread;
     // every pointer handed to Win32 lives for the duration of the call, and the
@@ -374,12 +473,20 @@ fn cmd_open(args: &[String]) -> CmdResult {
             let paint = Box::new(Paint {
                 color: COLORREF(PALETTE[i % PALETTE.len()]),
                 label: label.encode_utf16().collect(),
+                style,
             });
             SetWindowLongPtrW(h, GWLP_USERDATA, Box::into_raw(paint) as isize);
             let dpi = GetDpiForWindow(h).max(96) as i32;
             let s = |v: i32| v * dpi / 96;
             let off = (i as i32 % 10) * 28;
-            let _ = SetWindowPos(h, None, s(120 + off), s(90 + off), s(640), s(400), SWP_NOZORDER | SWP_NOACTIVATE);
+            match &rect {
+                Some(r) => {
+                    let _ = SetWindowPos(h, None, s(r[0]), s(r[1]), s(r[2]), s(r[3]), SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                None => {
+                    let _ = SetWindowPos(h, None, s(120 + off), s(90 + off), s(640), s(400), SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
             hwnds.push(h);
         }
         for &h in &hwnds {
