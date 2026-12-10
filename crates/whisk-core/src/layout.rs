@@ -48,6 +48,10 @@ pub struct LayoutInput {
     pub scale: f32,
     /// Number of rows after filtering.
     pub row_count: usize,
+    /// Number of rows the panel is sized for: the unfiltered window count, so
+    /// typing a filter never resizes the panel under the user's eyes. Values
+    /// below `row_count` are treated as `row_count`.
+    pub size_rows: usize,
     /// First visible row (from [`crate::view::ViewModel::scroll`]).
     pub scroll: usize,
     /// Source size of the selected window's DWM thumbnail (`DwmQueryThumbnailSourceSize`), if any.
@@ -60,7 +64,7 @@ pub struct LayoutInput {
 pub struct Layout {
     /// Switcher window rectangle, screen coordinates.
     pub window: Rect,
-    /// Left column holding the search field and rows (client coordinates).
+    /// Left column holding the search field, rows and key hints (client coordinates).
     pub list: Rect,
     /// Type-to-filter field at the top of the list column.
     pub search: Rect,
@@ -68,9 +72,17 @@ pub struct Layout {
     pub rows: Vec<Rect>,
     /// Which view rows are visible.
     pub visible: Range<usize>,
+    /// Area the rows may use (below the search field, above the footer).
+    pub rows_area: Rect,
+    /// One-line key-hint footer pinned to the bottom of the list column.
+    pub footer: Rect,
     /// Right-hand area reserved for the preview.
     pub preview_area: Rect,
-    /// Aspect-fitted, centred thumbnail destination inside `preview_area`; `None` without a source.
+    /// Caption strip (icon, title, app) directly above the thumbnail or card.
+    pub caption: Rect,
+    /// The preview's glass card: caption plus thumbnail (or the placeholder).
+    pub card: Rect,
+    /// Aspect-fitted thumbnail destination inside `card`; `None` without a source.
     pub preview: Option<Rect>,
 }
 
@@ -81,17 +93,26 @@ pub mod dip {
     pub const PAD: f32 = 12.0;
     /// Gap between the list column and the preview column.
     pub const GAP: f32 = 12.0;
+    /// Inset of the search field, rows and footer inside the list surface.
+    pub const LIST_INSET: f32 = 6.0;
     /// Height of the search / header line at the top of the list column.
     pub const SEARCH_H: f32 = 40.0;
     /// Space between the search line and the first row.
     pub const SEARCH_GAP: f32 = 4.0;
+    /// Key-hint footer at the bottom of the list column.
+    pub const FOOTER_H: f32 = 28.0;
     /// Caption strip (icon + title of the selected window) above the thumbnail.
     pub const CAPTION_H: f32 = 40.0;
-    /// Inset of the thumbnail inside the preview box, leaves room for its frame.
-    pub const PREVIEW_INSET: f32 = 4.0;
+    /// Inset of the thumbnail inside the preview card, leaves room for its frame.
+    pub const PREVIEW_INSET: f32 = 6.0;
+    /// Narrowest preview card (so the caption has room next to a tall, thin window).
+    pub const CARD_W_MIN: f32 = 360.0;
     /// Preferred preview width and its limits.
     pub const PREVIEW_W_MAX: f32 = 900.0;
     pub const PREVIEW_W_MIN: f32 = 240.0;
+    /// The content never gets shorter than this, so two windows still get a
+    /// usefully large preview.
+    pub const MIN_CONTENT_H: f32 = 360.0;
     /// Share of the work area the window may use at most.
     pub const MAX_W_FRACTION: f32 = 0.9;
     pub const MAX_H_FRACTION: f32 = 0.85;
@@ -100,10 +121,13 @@ pub mod dip {
 /// Computes the switcher geometry. Never panics, whatever the input (zero rows,
 /// tiny work areas, extreme scales).
 ///
-/// Shape: a list column of `list_width` DIPs on the left (search line on top,
-/// then rows), a preview column on the right whose box is 16:10, and the window
-/// height is the taller of the two columns. The window is centred in the work area
-/// and never larger than [`dip::MAX_W_FRACTION`] x [`dip::MAX_H_FRACTION`] of it.
+/// Shape: a list column of `list_width` DIPs on the left (search field on top,
+/// rows, then a key-hint footer), and a preview column on the right. The list
+/// drives the height: the content is as tall as the list needs (sized for
+/// `size_rows`), but at least [`dip::MIN_CONTENT_H`], and the preview column's
+/// width follows from that height (a 16:10 box under the caption). The window is
+/// centred in the work area and never larger than [`dip::MAX_W_FRACTION`] x
+/// [`dip::MAX_H_FRACTION`] of it.
 pub fn compute(input: &LayoutInput) -> Layout {
     let scale = if input.scale.is_finite() { input.scale.clamp(0.5, 8.0) } else { 1.0 };
     let px = |d: f32| -> i32 { (d * scale).round() as i32 };
@@ -120,23 +144,24 @@ pub fn compute(input: &LayoutInput) -> Layout {
     let list_w = (input.metrics.list_width.clamp(120, 2000) as f32)
         .min((max_w - 2.0 * dip::PAD - dip::GAP - dip::PREVIEW_W_MIN).max(120.0));
 
-    // Preview box: 16:10 below a caption strip, as wide as fits.
-    let mut preview_w = (max_w - 2.0 * dip::PAD - dip::GAP - list_w).clamp(0.0, dip::PREVIEW_W_MAX);
-    let mut preview_h = preview_w * 10.0 / 16.0 + dip::CAPTION_H;
-    if preview_h > inner_max_h {
-        preview_h = inner_max_h;
-        preview_w = ((preview_h - dip::CAPTION_H).max(0.0) * 16.0 / 10.0).min(preview_w);
-    }
-
     // Rows that fit: config cap, then height cap (at least one when any exist).
-    let rows_top = dip::SEARCH_H + dip::SEARCH_GAP;
-    let fit_by_height = (((inner_max_h - rows_top) / row_h).floor().max(1.0)) as usize;
+    let inset = dip::LIST_INSET;
+    let rows_top = inset + dip::SEARCH_H + dip::SEARCH_GAP;
+    let rows_bottom_pad = dip::FOOTER_H + inset;
+    let fit_by_height = (((inner_max_h - rows_top - rows_bottom_pad) / row_h).floor().max(1.0)) as usize;
     let cap = (input.metrics.max_rows.max(1) as usize).min(fit_by_height);
     let visible_count = input.row_count.min(cap);
-    let list_h = rows_top + visible_count as f32 * row_h;
-    // Both columns already respect the height cap (except a degenerate work area
-    // where one row is still shown), so the content is simply the taller one.
-    let content_h = preview_h.max(list_h);
+    let size_count = input.size_rows.max(input.row_count).min(cap);
+    let list_h = rows_top + size_count as f32 * row_h + rows_bottom_pad;
+    // The rows already respect the height cap (except on a degenerate work area,
+    // where one row is still shown), so only the minimum needs capping here.
+    let content_h = list_h.max(dip::MIN_CONTENT_H.min(inner_max_h));
+
+    // Preview column: a 16:10 thumbnail box under the caption, as tall as the
+    // content allows, capped by the width that is left.
+    let avail_w = (max_w - 2.0 * dip::PAD - dip::GAP - list_w).clamp(0.0, dip::PREVIEW_W_MAX);
+    let box_h = (content_h - dip::CAPTION_H - 2.0 * dip::PREVIEW_INSET).max(0.0);
+    let preview_w = (box_h * 16.0 / 10.0 + 2.0 * dip::PREVIEW_INSET).min(avail_w).max(avail_w.min(dip::PREVIEW_W_MIN));
 
     let win_w = 2.0 * dip::PAD + list_w + dip::GAP + preview_w;
     let win_h = 2.0 * dip::PAD + content_h;
@@ -147,7 +172,8 @@ pub fn compute(input: &LayoutInput) -> Layout {
     let list_px_w = px(dip::PAD + list_w) - pad;
     let content_px_h = px(dip::PAD + content_h) - pad;
     let list = Rect::new(pad, pad, list_px_w, content_px_h);
-    let search = Rect::new(pad, pad, list_px_w, px(dip::PAD + dip::SEARCH_H) - pad);
+    let (ix, iw) = (px(dip::PAD + inset), px(dip::PAD + list_w - inset) - px(dip::PAD + inset));
+    let search = Rect::new(ix, px(dip::PAD + inset), iw, px(dip::PAD + inset + dip::SEARCH_H) - px(dip::PAD + inset));
 
     let first = input.scroll.min(input.row_count.saturating_sub(visible_count));
     let visible = first..first + visible_count;
@@ -155,15 +181,63 @@ pub fn compute(input: &LayoutInput) -> Layout {
         .map(|i| {
             let top = px(dip::PAD + rows_top + i as f32 * row_h);
             let bottom = px(dip::PAD + rows_top + (i + 1) as f32 * row_h);
-            Rect::new(pad, top, list_px_w, bottom - top)
+            Rect::new(ix, top, iw, bottom - top)
         })
         .collect();
+    let footer_top = px(dip::PAD + content_h - rows_bottom_pad);
+    let footer = Rect::new(ix, footer_top, iw, px(dip::PAD + content_h - inset) - footer_top);
+    let rows_top_px = px(dip::PAD + rows_top);
+    let rows_area = Rect::new(ix, rows_top_px, iw, (footer_top - rows_top_px).max(0));
 
     let px_x = px(dip::PAD + list_w + dip::GAP);
     let preview_area = Rect::new(px_x, pad, (ww - pad - px_x).max(0), content_px_h);
-    let preview = input.preview_source.map(|src| aspect_fit(src, preview_box(preview_area, scale)));
+    let placed = place_preview(preview_area, scale, input.preview_source);
 
-    Layout { window, list, search, rows, visible, preview_area, preview }
+    Layout {
+        window,
+        list,
+        search,
+        rows,
+        visible,
+        rows_area,
+        footer,
+        preview_area,
+        caption: placed.caption,
+        card: placed.card,
+        preview: placed.thumb,
+    }
+}
+
+/// Where the preview's parts go inside the preview column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewPlacement {
+    pub caption: Rect,
+    pub card: Rect,
+    pub thumb: Option<Rect>,
+}
+
+/// Places the caption, the card and the aspect-fitted thumbnail of a source of
+/// size `src` in `area`. The caption always sits directly above the thumbnail
+/// (the same gap for every aspect ratio), and caption plus thumbnail are
+/// centred in the column as one block, so spare space is split equally above
+/// and below instead of opening a gap under the caption. Without a source the
+/// card fills the whole column (the minimised / unavailable placeholder).
+pub fn place_preview(area: Rect, scale: f32, src: Option<(i32, i32)>) -> PreviewPlacement {
+    let scale = if scale.is_finite() { scale.clamp(0.5, 8.0) } else { 1.0 };
+    let cap = (dip::CAPTION_H * scale).round() as i32;
+    let inset = (dip::PREVIEW_INSET * scale).round() as i32;
+    let bx = preview_box(area, scale);
+    let Some(src) = src else {
+        return PreviewPlacement { caption: Rect::new(area.x, area.y, area.w, cap.min(area.h)), card: area, thumb: None };
+    };
+    let fit = aspect_fit(src, bx);
+    let block_h = cap + fit.h + 2 * inset;
+    let top = area.y + ((area.h - block_h) / 2).max(0);
+    let card_w = (fit.w + 2 * inset).max(((dip::CARD_W_MIN * scale).round() as i32).min(area.w));
+    let card = Rect::new(area.x + (area.w - card_w) / 2, top, card_w, block_h.min(area.h));
+    let thumb = Rect::new(fit.x, top + cap + inset, fit.w, fit.h);
+    let caption = Rect::new(card.x, top, card.w, cap);
+    PreviewPlacement { caption, card, thumb: Some(thumb) }
 }
 
 /// The part of `preview_area` the thumbnail may use: below the caption strip,
@@ -223,6 +297,7 @@ mod tests {
             work_area: Rect::new(0, 0, (2048.0 * scale) as i32, (1104.0 * scale) as i32),
             scale,
             row_count: rows,
+            size_rows: rows,
             scroll: 0,
             preview_source: Some((1920, 1080)),
             metrics: LayoutMetrics { list_width: 360, row_height: 44, max_rows: 12 },
@@ -256,6 +331,12 @@ mod tests {
                 }
                 let p = l.preview.unwrap();
                 assert!(inside(p, l.preview_area));
+                assert!(inside(p, l.card));
+                assert!(inside(l.card, l.preview_area), "{scale} {rows} {:?} {:?}", l.card, l.preview_area);
+                assert!(inside(l.footer, l.list));
+                if let Some(last) = l.rows.last() {
+                    assert!(last.bottom() <= l.footer.y, "rows overlap the footer");
+                }
                 // Centred (within one pixel of rounding).
                 let dx = (i.work_area.w - l.window.w) - 2 * l.window.x;
                 assert!(dx.abs() <= 1);
@@ -295,6 +376,7 @@ mod tests {
                     work_area: wa,
                     scale,
                     row_count: usize::MAX,
+                    size_rows: usize::MAX,
                     scroll: usize::MAX,
                     preview_source: Some((0, 0)),
                     metrics,
@@ -314,6 +396,74 @@ mod tests {
         let last = l.rows.last().unwrap();
         assert!(last.bottom() <= l.list.bottom());
         assert!(l.rows.len() < 12 && !l.rows.is_empty());
+    }
+
+    #[test]
+    fn list_drives_the_height() {
+        // 125 % on a 2048x1152 logical screen, like the target laptop.
+        let s = 1.25;
+        let h = |rows: usize| compute(&input(rows, s)).window.h;
+        let min_h = ((dip::MIN_CONTENT_H + 2.0 * dip::PAD) * s).round() as i32;
+        for rows in [0, 1, 2, 6] {
+            assert!((h(rows) - min_h).abs() <= 1, "{rows} rows: {} vs min {min_h}", h(rows));
+        }
+        assert!(h(12) > h(6) + 100, "12 rows must be taller than the minimum");
+        assert_eq!(h(30), h(12), "30 rows scroll inside the 12-row panel");
+        // The preview follows the height: compact panel, smaller preview.
+        let w2 = compute(&input(2, s)).preview_area.w;
+        let w12 = compute(&input(12, s)).preview_area.w;
+        assert!(w2 < w12, "{w2} {w12}");
+    }
+
+    #[test]
+    fn full_list_has_equal_top_and_bottom_padding() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for rows in [6, 12, 30] {
+                let l = compute(&input(rows, scale));
+                let list_h_dip = dip::LIST_INSET * 2.0 + dip::SEARCH_H + dip::SEARCH_GAP + dip::FOOTER_H + rows.min(12) as f32 * 44.0;
+                if list_h_dip < dip::MIN_CONTENT_H {
+                    continue;
+                }
+                let top = l.search.y - l.list.y;
+                let bottom = l.list.bottom() - l.footer.bottom();
+                assert!((top - bottom).abs() <= 1, "{scale} {rows}: top {top} bottom {bottom}");
+                // The last row touches the footer: no dead band in a full list.
+                assert_eq!(l.rows.last().unwrap().bottom(), l.footer.y, "{scale} {rows}");
+            }
+        }
+    }
+
+    #[test]
+    fn filtering_does_not_resize_the_panel() {
+        let mut i = input(2, 1.25);
+        i.size_rows = 12;
+        let filtered = compute(&i);
+        let full = compute(&input(12, 1.25));
+        assert_eq!(filtered.window, full.window);
+        assert_eq!(filtered.rows.len(), 2);
+    }
+
+    #[test]
+    fn caption_gap_is_the_same_for_every_aspect() {
+        let area = Rect::new(500, 15, 1000, 700);
+        let mut gaps = Vec::new();
+        for src in [(1920, 1080), (1024, 768), (1080, 1920), (3000, 500)] {
+            let p = place_preview(area, 1.25, Some(src));
+            let t = p.thumb.unwrap();
+            assert!(inside(t, p.card) && inside(p.card, area), "{src:?} {p:?}");
+            assert_eq!(p.caption.bottom(), p.card.y + p.caption.h);
+            gaps.push(t.y - p.caption.bottom());
+            // Block centred: equal space above and below (within rounding).
+            let above = p.card.y - area.y;
+            let below = area.bottom() - p.card.bottom();
+            assert!((above - below).abs() <= 1, "{src:?} above {above} below {below}");
+            // Thumbnail centred horizontally in the card.
+            assert!(((t.x - p.card.x) - (p.card.right() - t.right())).abs() <= 1);
+        }
+        assert!(gaps.windows(2).all(|w| w[0] == w[1]), "{gaps:?}");
+        let none = place_preview(area, 1.25, None);
+        assert_eq!(none.card, area);
+        assert_eq!(none.thumb, None);
     }
 
     #[test]

@@ -12,7 +12,11 @@ use crate::switcher::SwitcherConfig;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme {
-    /// Follow the Windows app theme (`AppsUseLightTheme`).
+    /// Translucent frosted glass over a strong blur of the desktop (default).
+    /// Its tint follows the Windows app theme; it falls back to the solid
+    /// panel when transparency effects are off or high contrast is on.
+    Glass,
+    /// Solid panel that follows the Windows app theme (`AppsUseLightTheme`).
     Auto,
     Dark,
     Light,
@@ -70,7 +74,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             show_delay_ms: 0,
-            theme: Theme::Auto,
+            theme: Theme::Glass,
             monitor: MonitorChoice::Foreground,
             list_width: 360,
             row_height: 44,
@@ -271,7 +275,7 @@ fn apply(cfg: &mut Config, key: &str, value: &str) -> Result<(), String> {
     }
     match key {
         "show_delay_ms" => cfg.show_delay_ms = integer(value, SHOW_DELAY_RANGE)?,
-        "theme" => cfg.theme = choice(value, &[("auto", Theme::Auto), ("dark", Theme::Dark), ("light", Theme::Light)])?,
+        "theme" => cfg.theme = choice(value, &[("glass", Theme::Glass), ("auto", Theme::Auto), ("dark", Theme::Dark), ("light", Theme::Light)])?,
         "monitor" => {
             cfg.monitor = choice(
                 value,
@@ -313,6 +317,7 @@ pub fn describe_field(cfg: &Config, key: &str) -> String {
     match key {
         "show_delay_ms" => cfg.show_delay_ms.to_string(),
         "theme" => match cfg.theme {
+            Theme::Glass => "\"glass\"",
             Theme::Auto => "\"auto\"",
             Theme::Dark => "\"dark\"",
             Theme::Light => "\"light\"",
@@ -361,8 +366,9 @@ const DEFAULT_FILE: &str = r##"# Whisk configuration
 # 0 shows it at once. Range 0..=2000.
 # show_delay_ms = 0
 
-# Colours: "auto" follows the Windows app mode, or "dark" or "light".
-# theme = "auto"
+# Look: "glass" (translucent frosted glass, tint follows the Windows app mode),
+# "auto" (solid, follows the app mode), "dark" or "light" (solid).
+# theme = "glass"
 
 # Where the switcher appears: "cursor" (monitor under the mouse),
 # "foreground" (monitor of the active window) or "primary".

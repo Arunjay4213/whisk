@@ -34,3 +34,50 @@ pub struct ViewModel {
     /// Number of windows before filtering (for a "3 of 17" hint).
     pub total: usize,
 }
+
+/// How a row's two text lines read, decided from its title and app name.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RowText<'a> {
+    /// Title on top, app name below.
+    TwoLines { title: &'a str },
+    /// The title says nothing beyond the app name ("WhatsApp" / "WhatsApp"):
+    /// one line, vertically centred.
+    AppOnly,
+}
+
+/// The title as displayed: a trailing " - <app name>" (or " - <first word of
+/// the app name>", as in "Notes - Brave" for "Brave Browser") is dropped,
+/// because the app line already says it. Search still sees the full title.
+pub fn row_text<'a>(title: &'a str, app: &str) -> RowText<'a> {
+    let t = title.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case(app.trim()) {
+        return RowText::AppOnly;
+    }
+    let first_word = app.split_whitespace().next().unwrap_or("");
+    for sep in [" - ", " \u{2013} ", " \u{2014} ", " | "] {
+        if let Some(i) = title.rfind(sep) {
+            let tail = title[i + sep.len()..].trim();
+            let matches = |name: &str| !name.is_empty() && tail.eq_ignore_ascii_case(name);
+            if (matches(app.trim()) || matches(first_word)) && !title[..i].trim().is_empty() {
+                return RowText::TwoLines { title: &title[..i] };
+            }
+        }
+    }
+    RowText::TwoLines { title }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{RowText, row_text};
+
+    #[test]
+    fn row_text_drops_repeated_app_names() {
+        assert_eq!(row_text("Claude", "Claude"), RowText::AppOnly);
+        assert_eq!(row_text("", "Spotify"), RowText::AppOnly);
+        assert_eq!(row_text("Math 535 final prep - Brave", "Brave Browser"), RowText::TwoLines { title: "Math 535 final prep" });
+        assert_eq!(row_text("notes.txt - Notepad", "Notepad"), RowText::TwoLines { title: "notes.txt" });
+        assert_eq!(row_text("Inbox - Outlook - Work", "Outlook"), RowText::TwoLines { title: "Inbox - Outlook - Work" });
+        assert_eq!(row_text(" - Brave", "Brave"), RowText::TwoLines { title: " - Brave" });
+    }
+}
