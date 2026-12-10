@@ -52,6 +52,8 @@ use crate::msg::{WM_WHISK_COMMAND, WM_WHISK_HOOK_STATUS, WM_WHISK_QUIT};
 /// Private thread messages of the hook thread (posted to its own queue, never to a window).
 const HM_SESSION_OPENED: u32 = WM_APP + 0x40;
 const HM_SET_CONFIG: u32 = WM_APP + 0x41;
+/// The UI ended the session on its own (mouse click, control channel): return the filter to Idle.
+const HM_END_SESSION: u32 = WM_APP + 0x42;
 
 /// Session watchdog period (only runs while a session is open).
 pub const SESSION_WATCH_MS: u32 = 100;
@@ -360,6 +362,7 @@ impl HookState {
         let verdict = self.filter.on_key(ev);
         if let Some(cmd) = verdict.command {
             if let Command::Open { .. } = cmd {
+                crate::bench::probe::hook_open_key();
                 // Hand Alt+Tab back to Windows if Whisk's UI cannot respond.
                 let hung = self.ui.liveness(kb.time) == UiLiveness::Hung;
                 if hung || !self.post(cmd, kb.time) {
@@ -447,6 +450,7 @@ fn refresh_hook(st: &mut HookState) {
         post_status(st.router, true);
     }
     st.install = Install::Installed(new);
+    crate::shell::panic::register_keyboard_hook(Some(new));
     STATS.status.store(HookStatus::Installed as u32, Relaxed);
 }
 
@@ -640,6 +644,7 @@ fn hook_thread_main(
         let _ = ready.send(Err(windows::core::Error::from_thread()));
         return;
     };
+    crate::shell::panic::register_keyboard_hook(Some(hook));
     let mut filter = KeyFilter::new(config);
     // Alt may already be held (e.g. restart during a key press).
     filter.reset(current_modifiers());
@@ -684,6 +689,13 @@ fn hook_thread_main(
                     }
                     continue;
                 }
+                HM_END_SESSION => {
+                    with_state(|st| {
+                        st.filter.end_session();
+                        disarm_session_watch(st);
+                    });
+                    continue;
+                }
                 HM_SET_CONFIG => {
                     let cfg = unpack_config(msg.wParam.0, msg.lParam.0);
                     with_state(|st| st.filter.set_config(cfg));
@@ -721,6 +733,7 @@ fn hook_thread_main(
     if let Some(mut st) = state {
         disarm_session_watch(&mut st);
         if let Install::Installed(h) = st.install {
+            crate::shell::panic::register_keyboard_hook(None);
             // SAFETY: our own hook handle.
             let _ = unsafe { UnhookWindowsHookEx(h) };
         }
@@ -750,6 +763,14 @@ impl HookThread {
         let (w, l) = pack_config(config);
         // SAFETY: non-blocking post to the hook thread's queue.
         let _ = unsafe { PostThreadMessageW(self.thread_id, HM_SET_CONFIG, WPARAM(w), LPARAM(l)) };
+    }
+
+    /// The UI ended the session by itself (mouse click, control channel). The
+    /// filter returns to Idle so Tab and letters are not swallowed with nothing
+    /// on screen while Alt is still held. Never blocks.
+    pub fn end_session(&self) {
+        // SAFETY: non-blocking post to the hook thread's queue.
+        let _ = unsafe { PostThreadMessageW(self.thread_id, HM_END_SESSION, WPARAM(0), LPARAM(0)) };
     }
 
     /// Unhooks and joins the thread.

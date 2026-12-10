@@ -1,19 +1,23 @@
 //! Whisk entry point: command-line parsing and dispatch. Owner: integrator
 //! (the `Cli` grammar is shared with testkit and shell; change it through the integrator).
 #![windows_subsystem = "windows"]
-// Module stubs are wired up incrementally by their owners; drop this once all are live.
-#![allow(dead_code, unused_variables)]
 
+#[allow(dead_code)] // also exposes diagnostics and test entry points
 mod activate;
 mod app;
 mod bench;
 mod ctl;
+#[allow(dead_code)] // also exposes diagnostics and test entry points
 mod hook;
+#[allow(dead_code)] // also exposes diagnostics and test entry points
 mod icons;
 mod msg;
+#[allow(dead_code)] // also exposes diagnostics and test entry points
 mod shell;
+#[allow(dead_code)] // also exposes diagnostics and test entry points
 mod ui;
 mod winevents;
+#[allow(dead_code)] // also exposes diagnostics and test entry points
 mod winlist;
 
 use std::process::ExitCode;
@@ -60,6 +64,8 @@ pub enum Mode {
     DumpWindows,
     /// Run the latency benchmark and print JSON.
     Bench,
+    /// Write per-app icon PNGs, a contact sheet and an index to `Cli::dump_dir`.
+    DumpIcons,
     Version,
     Help,
 }
@@ -73,6 +79,8 @@ pub struct Cli {
     pub instance: String,
     /// Exit by itself after this many milliseconds (tests and `--demo`).
     pub exit_after_ms: Option<u32>,
+    /// Output folder for `--dump-icons`.
+    pub dump_dir: Option<String>,
 }
 
 pub const USAGE: &str = "\
@@ -83,6 +91,7 @@ USAGE:
   whisk.exe ctl <show|next|prev|commit|cancel|quit|state> [--instance NAME]
   whisk.exe --demo [--exit-after MS]       show the UI without the keyboard hook
   whisk.exe --dump-windows                 print the window list as JSON
+  whisk.exe --dump-icons DIR               write every open app's icons as PNGs to DIR
   whisk.exe --bench [--instance NAME]      run the latency benchmark, print JSON
   whisk.exe --version
 ";
@@ -92,7 +101,7 @@ fn valid_instance(s: &str) -> bool {
 }
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String> {
-    let mut cli = Cli { mode: Mode::Run, instance: "default".to_owned(), exit_after_ms: None };
+    let mut cli = Cli { mode: Mode::Run, instance: "default".to_owned(), exit_after_ms: None, dump_dir: None };
     let mut mode_set = false;
     let mut set_mode = |cli: &mut Cli, m: Mode| -> Result<(), String> {
         if mode_set {
@@ -110,6 +119,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String
             "--demo" => set_mode(&mut cli, Mode::Demo)?,
             "--dump-windows" => set_mode(&mut cli, Mode::DumpWindows)?,
             "--bench" => set_mode(&mut cli, Mode::Bench)?,
+            "--dump-icons" => {
+                cli.dump_dir = Some(it.next().ok_or("--dump-icons needs a folder")?);
+                set_mode(&mut cli, Mode::DumpIcons)?;
+            }
             "ctl" => {
                 let v = it.next().ok_or("ctl needs a verb")?;
                 let verb = CtlVerb::parse(&v).ok_or_else(|| format!("unknown ctl verb '{v}'"))?;
@@ -130,6 +143,21 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String
         }
     }
     Ok(cli)
+}
+
+fn dump_icons(dir: &str) -> ExitCode {
+    // SAFETY: no preconditions.
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
+    match icons::dump_open_windows(std::path::Path::new(dir), dpi, 1) {
+        Ok(summary) => {
+            println!("{summary}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("whisk: --dump-icons failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -155,5 +183,6 @@ fn main() -> ExitCode {
         Mode::Ctl(verb) => ctl::run_client(&cli.instance, verb),
         Mode::DumpWindows => winlist::dump_windows_json(),
         Mode::Bench => bench::run(&cli),
+        Mode::DumpIcons => dump_icons(cli.dump_dir.as_deref().unwrap_or(".")),
     }
 }

@@ -448,7 +448,10 @@ fn extract_icon(hwnd: HWND, exe: &str, size: u32) -> Option<IconBitmap> {
                 p[3] = 255;
             }
         }
-        Some(IconBitmap { size, pixels: px.into_boxed_slice() })
+        // Demo icons live outside the real cache: give them stamps from the top of the range.
+        static NEXT_STAMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 62);
+        let stamp = NEXT_STAMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(IconBitmap { size, pixels: px.into_boxed_slice(), stamp })
     }
 }
 
