@@ -4,8 +4,8 @@
 //! in order until the window really is the foreground window:
 //!
 //! 1. [`Strategy::Direct`]: `SetForegroundWindow`. Works whenever Whisk is the
-//!    foreground process (the switcher is shown and active) or holds the last
-//!    input event.
+//!    foreground process (the switcher is shown and active). Tried first only
+//!    in that case, because a refused call flashes the target's taskbar button.
 //! 2. [`Strategy::InputUnlock`]: inject an empty, tagged mouse input and try
 //!    again. The injection makes Whisk the process with the last input event,
 //!    which lifts the lock (the technique PowerToys uses). An empty mouse event
@@ -98,9 +98,12 @@ pub fn activate_window(id: WindowId) -> Activation {
     if is_foreground(hwnd) && !iconic(hwnd) {
         return Activation::Activated { strategy: Strategy::Direct, attempts: 1 };
     }
+    // A refused SetForegroundWindow makes the target's taskbar button flash, so
+    // only try the plain call first when Whisk owns the foreground already.
+    let order = if whisk_is_foreground() { STRATEGIES } else { [Strategy::InputUnlock, Strategy::AttachInput, Strategy::Direct] };
     let mut attempts = 0u8;
     for _round in 0..2 {
-        for strategy in STRATEGIES {
+        for strategy in order {
             if !exists(hwnd) {
                 return Activation::Gone;
             }
@@ -111,6 +114,19 @@ pub fn activate_window(id: WindowId) -> Activation {
         }
     }
     if is_elevated_window(hwnd) { Activation::Elevated } else { Activation::Refused }
+}
+
+fn whisk_is_foreground() -> bool {
+    // SAFETY: plain queries; pid is a valid out-pointer.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        pid == std::process::id()
+    }
 }
 
 fn exists(hwnd: HWND) -> bool {
