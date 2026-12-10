@@ -235,6 +235,29 @@ impl KeyFilter {
         self.mods
     }
 
+    /// Applies new key bindings (config reload). Keeps the session state and the
+    /// swallowed-key bookkeeping, so a reload during a session is harmless.
+    pub fn set_config(&mut self, config: KeyFilterConfig) {
+        self.config = config;
+    }
+
+    pub fn config(&self) -> KeyFilterConfig {
+        self.config
+    }
+
+    /// Forgets everything: no session, no modifiers, no swallowed keys. Used
+    /// when the OS stops delivering events to the hook for a while (session
+    /// lock, secure desktop) or when the hook thread hands a session back to
+    /// Windows. Returns [`Command::Cancel`] if a session was open, so the UI
+    /// closes without switching.
+    pub fn reset(&mut self, mods: Modifiers) -> Option<Command> {
+        let was = self.state;
+        self.state = FilterState::Idle;
+        self.mods = mods;
+        self.swallowed_down = KeySet::default();
+        (was == FilterState::Session).then_some(Command::Cancel)
+    }
+
     /// Re-synchronise with the real modifier state (for example from
     /// `GetAsyncKeyState` after the OS dropped hook events because of
     /// `LowLevelHooksTimeout`). If Alt is no longer down an open session is
@@ -285,6 +308,11 @@ impl KeyFilter {
         };
         if verdict.swallow {
             self.swallowed_down.insert(ev.vk);
+        } else {
+            // A key-down that reaches applications owns its key-up. Clearing a stale
+            // mark (left by a key-up the OS never delivered, e.g. across a session
+            // lock) guarantees that up is not swallowed and the key never sticks.
+            self.swallowed_down.take(ev.vk);
         }
         verdict
     }
@@ -505,6 +533,41 @@ mod tests {
         assert_eq!(f.resync(Modifiers::default()), Some(Command::Commit));
         assert_eq!(f.state(), FilterState::Idle);
         assert_eq!(f.resync(Modifiers::default()), None);
+    }
+
+    #[test]
+    fn lost_key_up_never_makes_a_later_key_stick() {
+        let mut f = filter();
+        down(&mut f, vk::LMENU);
+        down(&mut f, vk::TAB); // swallowed; its up is lost (e.g. Win+L)
+        f.resync(Modifiers::default());
+        // Later, plain Tab in an editor: the down passes, so its up must pass too.
+        assert_eq!(down(&mut f, vk::TAB), KeyVerdict::PASS);
+        assert_eq!(up(&mut f, vk::TAB), KeyVerdict::PASS);
+    }
+
+    #[test]
+    fn reset_cancels_open_session_and_forgets_swallowed_keys() {
+        let mut f = filter();
+        down(&mut f, vk::LMENU);
+        down(&mut f, vk::TAB);
+        down(&mut f, vk::KEY_A);
+        assert_eq!(f.reset(Modifiers::default()), Some(Command::Cancel));
+        assert_eq!(f.state(), FilterState::Idle);
+        assert!(!f.modifiers().alt);
+        assert_eq!(up(&mut f, vk::KEY_A), KeyVerdict::PASS);
+        assert_eq!(f.reset(Modifiers::default()), None);
+    }
+
+    #[test]
+    fn set_config_keeps_session() {
+        let mut f = filter();
+        down(&mut f, vk::LMENU);
+        down(&mut f, vk::TAB);
+        f.set_config(KeyFilterConfig { close_vk: None, ..KeyFilterConfig::default() });
+        assert_eq!(f.state(), FilterState::Session);
+        assert_eq!(down(&mut f, vk::KEY_Q).command, Some(Command::Char('q')));
+        assert_eq!(f.config().close_vk, None);
     }
 
     #[test]
