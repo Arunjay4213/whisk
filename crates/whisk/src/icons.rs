@@ -12,7 +12,15 @@
 //! 2. The window's own icon: `WM_GETICON` through `SendMessageTimeoutW` with
 //!    `SMTO_ABORTIFHUNG` and a 100 ms budget (a hung app cannot stall the
 //!    worker), then the class icon.
-//! 3. The executable's icon through `IShellItemImageFactory` at the exact size.
+//! 3. The executable's icon, read straight from its resources with
+//!    `PrivateExtractIconsW` at the exact size. No COM and no shell: measured
+//!    on the target laptop, `IShellItemImageFactory` on an exe path pulled in
+//!    windows.storage, Windows.UI.Xaml and a dozen more shell DLLs and about
+//!    6 MB of private memory that stays for the life of the process.
+//! 4. The stock application icon (imageres.dll, the icon Explorer shows for
+//!    an exe without one), so every row ends with a real picture and never a
+//!    letter tile. An app on the stock icon is retried a few times, because a
+//!    window that was just created often has no icon set yet.
 //!
 //! When the window icon is smaller than the target (it usually is 32 px), the
 //! executable's exact-size icon is used instead if the two are the same
@@ -110,6 +118,8 @@ pub enum IconSource {
     Package,
     Window,
     Executable,
+    /// No icon of its own was found: the stock application icon.
+    Stock,
 }
 
 /// The two rendered sizes of one app's icon.
@@ -123,10 +133,16 @@ struct IconPair {
 enum EntryState {
     /// Sent to the worker as request `request`; no result yet.
     Loading { request: u64, attempt: u8 },
-    /// Icon available.
+    /// The app's own icon.
     Ready(IconPair),
-    /// Every source failed `attempts` times; the placeholder is shown.
-    Missing { attempts: u8 },
+    /// Only the stock icon was found after `attempts` tries; it is shown, and
+    /// the next `request` tries again until `MAX_ATTEMPTS`.
+    Stock { pair: IconPair, attempts: u8 },
+    /// Showing the stock icon while request `request` (try `attempt`) looks
+    /// for the app's own icon again.
+    Upgrading { pair: IconPair, request: u64, attempt: u8 },
+    /// The worker is unavailable (could not start): nothing to show.
+    Missing,
 }
 
 struct Entry {
@@ -151,7 +167,7 @@ struct Outcome {
     id: u64,
     generation: u64,
     app_key: String,
-    result: Option<Extracted>,
+    result: Extracted,
 }
 
 /// Successfully extracted pixels (premultiplied) for both sizes.
@@ -231,13 +247,13 @@ impl IconCache {
     /// `pid` its process. Cheap to call for every row on every list change.
     pub fn request(&mut self, app_key: &str, window: WindowId, pid: u32) {
         let attempt = match self.entries.get(app_key).map(|e| &e.state) {
-            Some(EntryState::Ready(_)) | Some(EntryState::Loading { .. }) => return,
-            Some(EntryState::Missing { attempts }) if *attempts >= MAX_ATTEMPTS => return,
-            Some(EntryState::Missing { attempts }) => attempts + 1,
+            Some(EntryState::Ready(_) | EntryState::Loading { .. } | EntryState::Upgrading { .. } | EntryState::Missing) => return,
+            Some(EntryState::Stock { attempts, .. }) if *attempts >= MAX_ATTEMPTS => return,
+            Some(EntryState::Stock { attempts, .. }) => attempts + 1,
             None => 1,
         };
         let WorkerLink::Running { requests, .. } = &self.link else {
-            self.insert(app_key, EntryState::Missing { attempts: MAX_ATTEMPTS });
+            self.insert(app_key, EntryState::Missing);
             return;
         };
         let id = self.next_request;
@@ -252,10 +268,14 @@ impl IconCache {
             large: self.large,
         };
         if requests.send(req).is_ok() {
-            self.insert(app_key, EntryState::Loading { request: id, attempt });
+            let state = match self.entries.remove(app_key).map(|e| e.state) {
+                Some(EntryState::Stock { pair, .. }) => EntryState::Upgrading { pair, request: id, attempt },
+                _ => EntryState::Loading { request: id, attempt },
+            };
+            self.insert(app_key, state);
         } else {
             self.link = WorkerLink::Unavailable;
-            self.insert(app_key, EntryState::Missing { attempts: MAX_ATTEMPTS });
+            self.insert(app_key, EntryState::Missing);
         }
     }
 
@@ -267,7 +287,10 @@ impl IconCache {
     /// Cached icon of the given size, if ready.
     pub fn get_sized(&self, app_key: &str, size: IconSize) -> Option<&IconBitmap> {
         let entry = self.entries.get(app_key)?;
-        let EntryState::Ready(pair) = &entry.state else { return None };
+        let pair = match &entry.state {
+            EntryState::Ready(pair) | EntryState::Stock { pair, .. } | EntryState::Upgrading { pair, .. } => pair,
+            EntryState::Loading { .. } | EntryState::Missing => return None,
+        };
         entry.last_used.set(self.tick());
         Some(match size {
             IconSize::Small => &pair.small,
@@ -310,18 +333,21 @@ impl IconCache {
             }
             // Only accept the result of the request currently recorded for this key.
             let attempt = match self.entries.get(&out.app_key).map(|e| &e.state) {
-                Some(EntryState::Loading { request, attempt }) if *request == out.id => *attempt,
+                Some(EntryState::Loading { request, attempt } | EntryState::Upgrading { request, attempt, .. }) if *request == out.id => {
+                    *attempt
+                }
                 _ => continue,
             };
-            let state = match out.result {
-                Some(ex) => {
-                    let small = self.bitmap(self.small, ex.small);
-                    let large = self.bitmap(self.large, ex.large);
-                    EntryState::Ready(IconPair { small, large, source: ex.source })
-                }
-                None => EntryState::Missing { attempts: attempt },
+            let upgrading = matches!(self.entries.get(&out.app_key).map(|e| &e.state), Some(EntryState::Upgrading { .. }));
+            let small = self.bitmap(self.small, out.result.small);
+            let large = self.bitmap(self.large, out.result.large);
+            let pair = IconPair { small, large, source: out.result.source };
+            let state = match pair.source {
+                IconSource::Stock => EntryState::Stock { pair, attempts: attempt },
+                _ => EntryState::Ready(pair),
             };
-            changed |= matches!(state, EntryState::Ready(_));
+            // An upgrade that found the stock icon again changes nothing on screen.
+            changed |= !(upgrading && matches!(state, EntryState::Stock { .. }));
             self.insert(&out.app_key, state);
         }
         changed
@@ -349,8 +375,8 @@ impl IconCache {
     /// Source of a ready icon (diagnostics).
     pub fn source(&self, app_key: &str) -> Option<IconSource> {
         match &self.entries.get(app_key)?.state {
-            EntryState::Ready(pair) => Some(pair.source),
-            _ => None,
+            EntryState::Ready(pair) | EntryState::Stock { pair, .. } | EntryState::Upgrading { pair, .. } => Some(pair.source),
+            EntryState::Loading { .. } | EntryState::Missing => None,
         }
     }
 
@@ -389,7 +415,7 @@ impl IconCache {
             let victim = self
                 .entries
                 .iter()
-                .filter(|(_, e)| !matches!(e.state, EntryState::Loading { .. }))
+                .filter(|(_, e)| !matches!(e.state, EntryState::Loading { .. } | EntryState::Upgrading { .. }))
                 .min_by_key(|(_, e)| e.last_used.get())
                 .map(|(k, _)| k.clone());
             if let Some(k) = victim {
@@ -441,14 +467,71 @@ fn worker_main(requests: Receiver<Request>, results: Sender<Outcome>, shared: Ar
 pub(crate) struct Extractor {
     /// Memory DC used only as the `GetDIBits` context.
     dc: windows::Win32::Graphics::Gdi::HDC,
+    /// The stock application icon, rendered once per size pair.
+    stock: Option<(u32, u32, Vec<u8>, Vec<u8>)>,
 }
 
 impl Extractor {
     pub(crate) fn new() -> Self {
         // SAFETY: creates a memory DC compatible with the screen; deleted in Drop.
         let dc = unsafe { CreateCompatibleDC(None) };
-        Extractor { dc }
+        Extractor { dc, stock: None }
     }
+
+    /// The stock application icon at both sizes (cached).
+    fn stock(&mut self, small: u32, large: u32) -> Extracted {
+        if !matches!(&self.stock, Some((s, l, _, _)) if *s == small && *l == large) {
+            let sys = system_dir();
+            let imageres = format!("{sys}\\imageres.dll");
+            // Resource id 15 of imageres.dll is the shell's "application" icon.
+            let from_file = |ctx: &mut Extractor, size: u32| file_icon(ctx, &imageres, -15, size);
+            let s = from_file(self, small).or_else(|| system_app_icon(self, small)).unwrap_or_else(|| pixels::placeholder(small as usize));
+            let l = from_file(self, large).or_else(|| system_app_icon(self, large)).unwrap_or_else(|| pixels::placeholder(large as usize));
+            self.stock = Some((small, large, s, l));
+        }
+        let (_, _, s, l) = self.stock.as_ref().expect("just set");
+        Extracted { small: s.clone(), large: l.clone(), source: IconSource::Stock }
+    }
+}
+
+/// `%SystemRoot%\System32`.
+fn system_dir() -> String {
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 260];
+    // SAFETY: buffer of the length passed.
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() { "C:\\Windows\\System32".to_owned() } else { String::from_utf16_lossy(&buf[..n]) }
+}
+
+/// Icon `index` (negative: resource id) of a PE file, rendered by the system
+/// at exactly `size` px, premultiplied. No COM, no shell.
+fn file_icon(ctx: &mut Extractor, path: &str, index: i32, size: u32) -> Option<Vec<u8>> {
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, PrivateExtractIconsW};
+    let w: Vec<u16> = path.encode_utf16().collect();
+    if w.len() >= 260 {
+        return None;
+    }
+    let mut buf = [0u16; 260];
+    buf[..w.len()].copy_from_slice(&w);
+    let mut icons = [HICON::default(); 1];
+    // SAFETY: `buf` is a NUL-terminated MAX_PATH buffer and `icons` has room
+    // for the one icon requested; we own and destroy the returned HICON.
+    let got = unsafe { PrivateExtractIconsW(&buf, index, size as i32, size as i32, Some(&mut icons), None, 0) };
+    if got == 0 || got == u32::MAX || icons[0].is_invalid() {
+        return None;
+    }
+    let img = icon_image(ctx, icons[0]);
+    // SAFETY: the icon was created for us by PrivateExtractIconsW.
+    let _ = unsafe { DestroyIcon(icons[0]) };
+    Some(img?.fit(size as usize))
+}
+
+/// Last resort: the shared system IDI_APPLICATION icon, scaled.
+fn system_app_icon(ctx: &mut Extractor, size: u32) -> Option<Vec<u8>> {
+    use windows::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
+    // SAFETY: a shared system icon; it is never destroyed.
+    let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.ok()?;
+    Some(icon_image(ctx, icon)?.fit(size as usize))
 }
 
 impl Drop for Extractor {
@@ -460,9 +543,14 @@ impl Drop for Extractor {
     }
 }
 
-/// Finds the best icon for an app and renders it at both sizes. Runs on the
-/// worker (or the dump) thread; COM must be initialised.
-fn extract(ctx: &mut Extractor, app_key: &str, hwnd: usize, pid: u32, small: u32, large: u32) -> Option<Extracted> {
+/// Finds the best icon for an app and renders it at both sizes; ends with the
+/// stock icon, so it always returns a picture. Runs on the worker (or the
+/// dump) thread; COM must be initialised (packaged apps only).
+fn extract(ctx: &mut Extractor, app_key: &str, hwnd: usize, pid: u32, small: u32, large: u32) -> Extracted {
+    find_icon(ctx, app_key, hwnd, pid, small, large).unwrap_or_else(|| ctx.stock(small, large))
+}
+
+fn find_icon(ctx: &mut Extractor, app_key: &str, hwnd: usize, pid: u32, small: u32, large: u32) -> Option<Extracted> {
     let hwnd = HWND(hwnd as *mut _);
     // 1. Packaged app: the shell renders its logo at the exact size and theme.
     if let Some(aumid) = resolve_aumid(app_key, hwnd, pid) {
@@ -474,8 +562,8 @@ fn extract(ctx: &mut Extractor, app_key: &str, hwnd: usize, pid: u32, small: u32
     // 2./3. Window icon and executable icon.
     let window = window_icon(ctx, hwnd);
     let exe = exe_path(app_key, pid).and_then(|p| {
-        let s = shell_image(ctx, &p, small)?;
-        let l = shell_image(ctx, &p, large)?;
+        let s = file_icon(ctx, &p, 0, small)?;
+        let l = file_icon(ctx, &p, 0, large)?;
         Some((s, l))
     });
     match (window, exe) {
@@ -805,7 +893,7 @@ pub fn dump_open_windows(dir: &std::path::Path, dpi: u32, passes: u32) -> std::i
         results.clear();
         for (key, h, pid) in &apps {
             let t1 = std::time::Instant::now();
-            let r = extract(&mut ctx, key, *h, *pid, small, large);
+            let r = Some(extract(&mut ctx, key, *h, *pid, small, large));
             results.push((key.clone(), r, t1.elapsed().as_secs_f64() * 1000.0));
         }
         if pass == 0 {
