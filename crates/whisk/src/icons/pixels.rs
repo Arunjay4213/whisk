@@ -240,17 +240,17 @@ pub fn placeholder(size: usize) -> Vec<u8> {
         for x in 0..size {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
             let p = &mut px[(y * size + x) * 4..(y * size + x) * 4 + 4];
-            // Tile: mid grey at 30 % so it is visible on both themes without shouting.
+            // Tile: mid grey at 24 % so it is visible on both themes without shouting.
             let tile = coverage(rounded_rect_sd(fx, fy, c, c, tile_half, tile_half, tile_r));
-            blend_over(p, [0x8c, 0x8c, 0x8c], tile * 0.30);
+            blend_over(p, [0x8c, 0x8c, 0x8c], tile * 0.24);
             // Window frame: an outline (ring) of the inner rounded rectangle.
             let d = rounded_rect_sd(fx, fy, c, c, win_hw, win_hh, win_r);
             let ring = coverage(d) - coverage(d + stroke);
-            blend_over(p, [0xd8, 0xd8, 0xd8], ring.max(0.0) * 0.85);
+            blend_over(p, [0xa0, 0xa0, 0xa0], ring.max(0.0) * 0.95);
             // Title bar line.
             let inside = coverage(d + stroke * 0.5);
             let bar = coverage((fy - bar_y).abs() - stroke * 0.5) * inside;
-            blend_over(p, [0xd8, 0xd8, 0xd8], bar * 0.85);
+            blend_over(p, [0xa0, 0xa0, 0xa0], bar * 0.95);
         }
     }
     px
