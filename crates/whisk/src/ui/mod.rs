@@ -75,18 +75,20 @@ pub struct UiOptions {
     pub metrics: LayoutMetrics,
     /// Overall size factor from `size_percent`; multiplies the DPI scale.
     pub size_factor: f32,
+    /// Font size factor from `text_percent`; layout and icons are unaffected.
+    pub text_factor: f32,
 }
 
 impl UiOptions {
     pub fn from_config(c: &Config) -> UiOptions {
-        UiOptions { monitor: c.monitor, metrics: c.layout_metrics(), size_factor: c.size_factor() }
+        UiOptions { monitor: c.monitor, metrics: c.layout_metrics(), size_factor: c.size_factor(), text_factor: c.text_factor() }
     }
 }
 
 impl Default for UiOptions {
     fn default() -> Self {
         // The brief asks for the monitor of the foreground window.
-        UiOptions { monitor: MonitorChoice::Foreground, metrics: Config::default().layout_metrics(), size_factor: 1.0 }
+        UiOptions { monitor: MonitorChoice::Foreground, metrics: Config::default().layout_metrics(), size_factor: 1.0, text_factor: 1.0 }
     }
 }
 
@@ -216,6 +218,10 @@ impl SwitcherWindow {
     }
 
     pub fn set_options(&mut self, options: UiOptions) {
+        if options != self.options {
+            // Sizes may have changed: the cached frame no longer matches.
+            self.drawn = None;
+        }
         self.options = options;
     }
 
@@ -300,7 +306,7 @@ impl SwitcherWindow {
         let content = self.preview.content(layout.preview);
         // DWM clips the window (and the blur) to this radius; our edge follows it.
         let panel_radius = renderer::m::PANEL_R * self.scale;
-        let scene = Scene { view, layout, palette: &self.palette, scale: self.scale, icons, preview: content, panel_radius };
+        let scene = Scene { view, layout, palette: &self.palette, scale: self.scale, text_scale: self.scale * self.options.text_factor, icons, preview: content, panel_radius };
         let mut slot = self.shared.renderer.borrow_mut();
         if matches!(*slot, RendererSlot::Cold) {
             match Renderer::new() {

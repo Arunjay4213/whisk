@@ -177,6 +177,8 @@ pub struct Scene<'a, I: IconLookup + ?Sized> {
     pub layout: &'a Layout,
     pub palette: &'a Palette,
     pub scale: f32,
+    /// Scale for font sizes: `scale` times the configured text factor.
+    pub text_scale: f32,
     pub icons: &'a I,
     pub preview: PreviewContent,
     /// Corner radius of the panel's own anti-aliased shape, physical px.
@@ -185,6 +187,7 @@ pub struct Scene<'a, I: IconLookup + ?Sized> {
 
 struct Formats {
     scale: f32,
+    text_scale: f32,
     title: IDWriteTextFormat,
     title_center: IDWriteTextFormat,
     app: IDWriteTextFormat,
@@ -349,28 +352,30 @@ impl Renderer {
         }
     }
 
-    /// (Re)creates the text formats for a DPI scale. Cheap; only on scale change.
-    pub fn set_scale(&mut self, scale: f32) -> windows::core::Result<()> {
-        if self.formats.as_ref().is_some_and(|f| f.scale == scale) {
+    /// (Re)creates the text formats. `scale` sizes the icon-font glyphs, which
+    /// belong to the layout; `text_scale` sizes the words. Cheap; only on change.
+    pub fn set_scale(&mut self, scale: f32, text_scale: f32) -> windows::core::Result<()> {
+        if self.formats.as_ref().is_some_and(|f| f.scale == scale && f.text_scale == text_scale) {
             return Ok(());
         }
-        let s = scale;
+        let (s, t) = (scale, text_scale);
         let (lead, center, trail) = (DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_TRAILING);
         let (reg, semi) = (DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD);
         self.formats = Some(Formats {
             scale,
-            title: self.format(FONT_TEXT, reg, m::TITLE * s, lead, false)?,
-            title_center: self.format(FONT_TEXT, reg, m::TITLE * s, center, false)?,
-            app: self.format(FONT_SMALL, reg, m::APP * s, lead, false)?,
-            search: self.format(FONT_TEXT, reg, 14.0 * s, lead, false)?,
-            count: self.format(FONT_SMALL, reg, 12.0 * s, trail, false)?,
+            text_scale,
+            title: self.format(FONT_TEXT, reg, m::TITLE * t, lead, false)?,
+            title_center: self.format(FONT_TEXT, reg, m::TITLE * t, center, false)?,
+            app: self.format(FONT_SMALL, reg, m::APP * t, lead, false)?,
+            search: self.format(FONT_TEXT, reg, 14.0 * t, lead, false)?,
+            count: self.format(FONT_SMALL, reg, 12.0 * t, trail, false)?,
             glyph: self.format(FONT_ICONS, reg, 14.0 * s, center, false)?,
             badge: self.format(FONT_ICONS, reg, 8.0 * s, center, false)?,
-            caption: self.format(FONT_TEXT, semi, 14.0 * s, lead, false)?,
-            caption_app: self.format(FONT_SMALL, reg, 12.0 * s, trail, false)?,
-            card_title: self.format(FONT_DISPLAY, semi, m::CARD_TITLE * s, center, true)?,
-            card_note: self.format(FONT_SMALL, reg, 12.0 * s, center, false)?,
-            hint: self.format(FONT_SMALL, reg, 12.0 * s, lead, false)?,
+            caption: self.format(FONT_TEXT, semi, 14.0 * t, lead, false)?,
+            caption_app: self.format(FONT_SMALL, reg, 12.0 * t, trail, false)?,
+            card_title: self.format(FONT_DISPLAY, semi, m::CARD_TITLE * t, center, true)?,
+            card_note: self.format(FONT_SMALL, reg, 12.0 * t, center, false)?,
+            hint: self.format(FONT_SMALL, reg, 12.0 * t, lead, false)?,
             empty_glyph: self.format(FONT_ICONS, reg, m::EMPTY_GLYPH * s, center, false)?,
         });
         Ok(())
@@ -378,7 +383,7 @@ impl Renderer {
 
     /// Draws `damage` (client rectangles) of the scene onto `hdc` (the window's DC).
     pub fn draw<I: IconLookup + ?Sized>(&mut self, hdc: HDC, scene: &Scene<'_, I>, damage: &[Rect]) -> windows::core::Result<()> {
-        self.set_scale(scene.scale)?;
+        self.set_scale(scene.scale, scene.text_scale)?;
         if self.dev.as_ref().is_some_and(|d| d.edge_colors != (scene.palette.edge, scene.palette.edge_end)) {
             // Palette changed: the gradient stops are baked into the brush.
             self.dev = None;
