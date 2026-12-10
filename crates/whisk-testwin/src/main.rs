@@ -14,13 +14,14 @@
 //! whisk-testwin fg                         the foreground window: hwnd, title, class, pid
 //! whisk-testwin wait-fg HWND [--timeout MS] exit 0 once HWND is foreground, 1 on timeout
 //! whisk-testwin activate HWND              bring a window to the foreground (restore helper)
-//! whisk-testwin close HWND|--all           WM_CLOSE to our windows only
+//! whisk-testwin close HWND|--pid PID       WM_CLOSE to our windows only (one, or all of one helper)
 //! whisk-testwin minimize HWND              minimise one of our windows
 //! whisk-testwin keys SPEC..                inject keys with SendInput (see `keys_usage`)
 //! whisk-testwin procs NAME                 processes with that exe name: pid, path, memory, handles
 //! whisk-testwin cpu PID [--ms MS]          CPU time used by PID over MS (default 60000)
 //! whisk-testwin shot PATH.png              full virtual-screen screenshot (PNG via WIC)
 //! whisk-testwin ctl INSTANCE LINE..        raw control-pipe request; prints the JSON reply
+//! whisk-testwin ctl INSTANCE --repeat N LINE..  each LINE in order, N times; failures and timing
 //! ```
 //!
 //! Every subcommand prints exactly one JSON line on stdout (except `open`,
@@ -107,10 +108,10 @@ fn main() -> ExitCode {
 const USAGE: &str = "\
 whisk-testwin open --title NAME [--count N] [--exit-after MS] [--no-activate]
 whisk-testwin list | fg | wait-fg HWND [--timeout MS] | activate HWND
-whisk-testwin close HWND|--all | minimize HWND
+whisk-testwin close HWND|--pid PID | minimize HWND
 whisk-testwin keys SPEC..   (alt+ alt- shift+ shift- ctrl+ ctrl- tab esc enter del bs up down home end grave
                              a..z 0..9 text:abc sleep:MS gap:MS; held modifiers are released at the end)
-whisk-testwin procs NAME | cpu PID [--ms MS] | shot PATH.png | ctl INSTANCE LINE..";
+whisk-testwin procs NAME | cpu PID [--ms MS] | shot PATH.png | ctl INSTANCE LINE.. | ctl INSTANCE --repeat N LINE..";
 
 /// How a subcommand ended (exit code 0 or 1).
 enum Outcome {
@@ -391,6 +392,9 @@ fn cmd_open(args: &[String]) -> CmdResult {
                 pump_for(Duration::from_millis(60));
             }
         }
+        // Let the open animation finish, so screenshots and z-order checks
+        // right after the JSON line see the settled desktop.
+        pump_for(Duration::from_millis(250));
         hwnds
     };
     let list: Vec<String> = hwnds.iter().map(|&h| window_json(h)).collect();
@@ -514,8 +518,15 @@ fn cmd_activate(args: &[String]) -> CmdResult {
 }
 
 fn cmd_close(args: &[String]) -> CmdResult {
-    let arg = args.first().ok_or_else(|| Usage("close needs HWND or --all".into()))?;
-    let targets = if arg == "--all" { our_windows() } else { vec![parse_hwnd(arg)?] };
+    let arg = args.first().ok_or_else(|| Usage("close needs HWND or --pid PID".into()))?;
+    // `--pid` closes only the windows of one helper process, so parallel
+    // testers (each with their own helper) never close each other's windows.
+    let targets = if arg == "--pid" {
+        let pid: u32 = parse_num(args.get(1).ok_or_else(|| Usage("--pid needs PID".into()))?, "PID")?;
+        our_windows().into_iter().filter(|&h| window_pid(h) == pid).collect()
+    } else {
+        vec![parse_hwnd(arg)?]
+    };
     let mut closed = 0;
     for h in targets {
         if !is_ours(h) {
@@ -876,6 +887,9 @@ fn screenshot_png(path: &str) -> windows::core::Result<(i32, i32)> {
 
 fn cmd_ctl(args: &[String]) -> CmdResult {
     let instance = args.first().ok_or_else(|| Usage("ctl needs INSTANCE and a request line".into()))?;
+    if args.get(1).map(String::as_str) == Some("--repeat") {
+        return ctl_repeat(instance, &args[2..]);
+    }
     let line = args[1..].join(" ");
     if line.is_empty() {
         return Err(Usage("ctl needs a request line".into()));
@@ -890,6 +904,43 @@ fn cmd_ctl(args: &[String]) -> CmdResult {
             Ok(Outcome::Fail)
         }
     }
+}
+
+/// `ctl INSTANCE --repeat N LINE..`: sends every LINE (each argument is one
+/// whole request line) in order, N times, over one connection per request,
+/// and reports failures and timing. Used by the 500-cycle handle-leak test.
+fn ctl_repeat(instance: &str, args: &[String]) -> CmdResult {
+    let n: u32 = parse_num(args.first().ok_or_else(|| Usage("--repeat needs N".into()))?, "N")?;
+    let lines = &args[1..];
+    if lines.is_empty() {
+        return Err(Usage("--repeat needs request lines".into()));
+    }
+    let t = Instant::now();
+    let (mut requests, mut failures) = (0u32, 0u32);
+    let mut last_error = String::new();
+    for _ in 0..n {
+        for line in lines {
+            requests += 1;
+            match pipe_request(instance, line) {
+                Ok(r) if r.starts_with("{\"ok\":true") => {}
+                Ok(r) => {
+                    failures += 1;
+                    last_error = r;
+                }
+                Err(e) => {
+                    failures += 1;
+                    last_error = e;
+                }
+            }
+        }
+    }
+    println!(
+        "{{\"ok\":{},\"iterations\":{n},\"requests\":{requests},\"failures\":{failures},\"elapsed_ms\":{},\"last_error\":{}}}",
+        failures == 0,
+        t.elapsed().as_millis(),
+        json_str(&last_error)
+    );
+    Ok(if failures == 0 { Outcome::Pass } else { Outcome::Fail })
 }
 
 /// Same wire protocol as `whisk.exe ctl`: one request line, one JSON reply line.
