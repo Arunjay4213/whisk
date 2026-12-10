@@ -1,70 +1,465 @@
 //! The switcher window and everything drawn in it. Owner: ui.
 //!
-//! One layered/DirectComposition popup created at startup and kept hidden;
-//! Show only positions it and makes it visible. Mica/acrylic backdrop via
-//! `DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE)`, rounded corners via
-//! `DWMWA_WINDOW_CORNER_PREFERENCE`, Direct2D + DirectWrite for the list, the
-//! DWM thumbnail API for the live preview. Per-monitor-v2 DPI aware.
+//! One borderless popup created at startup and kept hidden. Showing it is: pick
+//! the monitor, compute the layout, paint one frame into the software surface,
+//! then `SetWindowPos(SWP_SHOWWINDOW | SWP_NOACTIVATE)` while DWM-cloaked so the
+//! very first composed frame is the new one. The window never takes focus; the
+//! keyboard hook feeds it. Acrylic backdrop, rounded corners and shadow come from
+//! DWM attributes (`backdrop.rs`), the list is Direct2D + DirectWrite on a
+//! software render target (`renderer.rs`), the live preview is a DWM thumbnail
+//! (`preview.rs`). Per-monitor-v2 DPI aware: every show uses the target
+//! monitor's DPI.
+//!
+//! Repaints are damage-based: a selection change repaints the two affected rows
+//! and the preview column, an icon arriving repaints its row.
+//!
+//! All methods run on the UI thread.
 
 pub mod animation;
 pub mod backdrop;
+pub mod demo;
 pub mod hittest;
 pub mod preview;
 pub mod renderer;
 pub mod window;
 
-use whisk_core::config::Theme;
-use whisk_core::layout::Layout;
+use std::rc::Rc;
+
+use whisk_core::config::{Config, MonitorChoice, Theme};
+use whisk_core::layout::{self, Layout, LayoutInput, LayoutMetrics, Rect};
 use whisk_core::view::ViewModel;
 use whisk_core::WindowId;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow, UpdateWindow,
+};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyWindow, GetCursorPos, GetForegroundWindow, HWND_TOPMOST, KillTimer, SW_HIDE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow,
+};
+use windows::core::BOOL;
 
-use crate::icons::IconCache;
+use crate::icons::{IconBitmap, IconCache};
+use backdrop::Palette;
+use preview::Preview;
+use renderer::{Dib, PreviewContent, Renderer, Scene, Surface};
+use window::{PaletteState, Shared};
+
+/// Read access to app icons. Implemented by the real [`IconCache`]; the demo
+/// harness has its own.
+pub trait IconLookup {
+    fn icon(&self, app_key: &str) -> Option<&IconBitmap>;
+}
+
+impl IconLookup for IconCache {
+    fn icon(&self, app_key: &str) -> Option<&IconBitmap> {
+        self.get(app_key)
+    }
+}
+
+/// Icon edge length, in physical pixels, the renderer wants for a DPI scale.
+/// Create the [`IconCache`] with this (and call `set_size` when
+/// [`SwitcherWindow::scale`] changes) so icons are drawn crisp.
+pub fn icon_px_for_scale(scale: f32) -> u32 {
+    (renderer::ICON_REQUEST_DIP * scale).round().max(16.0) as u32
+}
+
+/// Options taken from the config file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiOptions {
+    pub monitor: MonitorChoice,
+    pub metrics: LayoutMetrics,
+}
+
+impl UiOptions {
+    pub fn from_config(c: &Config) -> UiOptions {
+        UiOptions { monitor: c.monitor, metrics: c.layout_metrics() }
+    }
+}
+
+impl Default for UiOptions {
+    fn default() -> Self {
+        // The brief asks for the monitor of the foreground window.
+        UiOptions { monitor: MonitorChoice::Foreground, metrics: Config::default().layout_metrics() }
+    }
+}
+
+/// Whether the switcher window is on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    Hidden,
+    Shown,
+}
+
+/// Timing of the paint paths, for `--bench` and the demo report.
+#[derive(Clone, Debug, Default)]
+pub struct PerfStats {
+    /// Microseconds from `show()` entry to the frame being on the window (blitted, uncloaked).
+    pub show_us: Vec<u32>,
+    /// Microseconds per `redraw()` (render damage + blit).
+    pub redraw_us: Vec<u32>,
+    /// Damaged area of the last redraw as a share of the window, 0..1.
+    pub last_damage_fraction: f32,
+}
+
+const PERF_KEEP: usize = 512;
+
+fn push_sample(v: &mut Vec<u32>, us: u32) {
+    if v.len() == PERF_KEEP {
+        v.remove(0);
+    }
+    v.push(us);
+}
+
+/// What was last painted, to compute damage for the next frame.
+struct Drawn {
+    view: ViewModel,
+    layout: Layout,
+    preview: PreviewContent,
+    /// Icon identity per visible row (0 = placeholder drawn), and for the selection.
+    icons: Vec<usize>,
+    sel_icon: usize,
+}
 
 /// The switcher window. Lives on the UI thread.
 pub struct SwitcherWindow {
     hwnd: HWND,
+    shared: Rc<Shared>,
+    renderer: Renderer,
+    theme: Theme,
+    palette: Palette,
+    options: UiOptions,
+    preview: Preview,
+    visibility: Visibility,
+    /// Monitor geometry chosen at the last show.
+    work_area: Rect,
+    scale: f32,
+    drawn: Option<Drawn>,
+    perf: PerfStats,
+    qpc_freq: i64,
+}
+
+fn now_qpc() -> i64 {
+    let mut t = 0i64;
+    // SAFETY: out-pointer to a live local.
+    let _ = unsafe { QueryPerformanceCounter(&mut t) };
+    t
+}
+
+fn icon_id<I: IconLookup + ?Sized>(icons: &I, key: &str) -> usize {
+    icons.icon(key).map_or(0, |i| i.pixels.as_ptr() as usize)
 }
 
 impl SwitcherWindow {
     /// Creates the (hidden) window and all device resources. Called once at startup.
     /// Mouse input on it is reported to `router` as `WM_WHISK_COMMAND` (Hover/Click).
     pub fn create(router: HWND, theme: Theme) -> windows::core::Result<Self> {
-        unimplemented!("SwitcherWindow::create (owner: ui)")
+        let shared = Rc::new(Shared::new(router));
+        let hwnd = window::create(&shared)?;
+        let palette = Palette::load(theme);
+        backdrop::apply(hwnd, &palette);
+        let renderer = Renderer::new()?;
+        let mut freq = 0i64;
+        // SAFETY: out-pointer to a live local.
+        let _ = unsafe { QueryPerformanceFrequency(&mut freq) };
+        let mut w = SwitcherWindow {
+            hwnd,
+            shared,
+            renderer,
+            theme,
+            palette,
+            options: UiOptions::default(),
+            preview: Preview::Empty,
+            visibility: Visibility::Hidden,
+            work_area: Rect::default(),
+            scale: 1.0,
+            drawn: None,
+            perf: PerfStats::default(),
+            qpc_freq: freq.max(1),
+        };
+        // Pre-create the text formats for the current monitor so the first show
+        // does not pay for them.
+        let (wa, scale) = w.target_monitor();
+        w.work_area = wa;
+        w.scale = scale;
+        w.renderer.set_scale(scale)?;
+        Ok(w)
     }
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
     }
 
+    pub fn set_options(&mut self, options: UiOptions) {
+        self.options = options;
+    }
+
+    /// DPI scale used for the last show (or at creation).
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    pub fn visibility(&self) -> Visibility {
+        self.visibility
+    }
+
+    pub fn perf(&self) -> &PerfStats {
+        &self.perf
+    }
+
+    fn us_since(&self, t0: i64) -> u32 {
+        ((now_qpc() - t0) as i128 * 1_000_000 / self.qpc_freq as i128) as u32
+    }
+
+    /// Work area and DPI scale of the monitor the switcher should appear on.
+    fn target_monitor(&self) -> (Rect, f32) {
+        // SAFETY: monitor queries with live out-pointers; all accept any HWND/point.
+        unsafe {
+            let mon: HMONITOR = match self.options.monitor {
+                MonitorChoice::Cursor => {
+                    let mut p = POINT::default();
+                    let _ = GetCursorPos(&mut p);
+                    MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST)
+                }
+                MonitorChoice::Foreground => MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY),
+                MonitorChoice::Primary => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+            };
+            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let wa = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let r = mi.rcWork;
+                Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
+            } else {
+                Rect::new(0, 0, 1280, 720)
+            };
+            let (mut dx, mut dy) = (96u32, 96u32);
+            let scale = if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() { dx as f32 / 96.0 } else { 1.0 };
+            (wa, scale)
+        }
+    }
+
+    fn compute(&self, view: &ViewModel, work_area: Rect, scale: f32) -> Layout {
+        layout::compute(&LayoutInput {
+            work_area,
+            scale,
+            row_count: view.rows.len(),
+            scroll: view.scroll,
+            preview_source: self.preview.source_size(),
+            metrics: self.options.metrics,
+        })
+    }
+
     /// Computes the layout for the target monitor (see `config.monitor`) and the view.
+    /// Use `layout.rows.len()` for `Switcher::set_visible_rows`.
     pub fn layout(&self, view: &ViewModel) -> Layout {
-        unimplemented!("SwitcherWindow::layout (owner: ui)")
+        let (wa, scale) = self.target_monitor();
+        self.compute(view, wa, scale)
     }
 
-    /// Positions, paints and shows the window (topmost, foreground). Must be fast:
+    fn refresh_palette(&mut self) {
+        if self.shared.palette.get() == PaletteState::Stale {
+            self.shared.palette.set(PaletteState::Current);
+            let p = Palette::load(self.theme);
+            if p != self.palette {
+                self.palette = p;
+                backdrop::apply(self.hwnd, &self.palette);
+                self.drawn = None;
+            }
+        }
+    }
+
+    /// Paints `damage` of the scene into the surface (creating it if needed) and
+    /// remembers what was drawn. Returns false if nothing could be drawn.
+    fn render<I: IconLookup + ?Sized>(&mut self, view: &ViewModel, layout: &Layout, icons: &I, damage: &[Rect]) -> bool {
+        let content = self.preview.content(layout.preview);
+        let (w, h) = (layout.window.w, layout.window.h);
+        {
+            let mut surface = self.shared.surface.borrow_mut();
+            let fits = matches!(&*surface, Surface::Ready(d) if d.w == w && d.h == h);
+            if !fits {
+                match Dib::new(w, h) {
+                    Ok(d) => *surface = Surface::Ready(d),
+                    Err(_) => return false,
+                }
+            }
+            let Surface::Ready(dib) = &*surface else { return false };
+            let scene = Scene { view, layout, palette: &self.palette, scale: self.scale, icons, preview: content };
+            if self.renderer.draw(dib, &scene, damage).is_err() {
+                // A software target has no device to lose; a failure here is a
+                // transient error. Force a full repaint next time.
+                self.drawn = None;
+                return false;
+            }
+        }
+        let first = layout.visible.start;
+        self.drawn = Some(Drawn {
+            view: view.clone(),
+            layout: layout.clone(),
+            preview: content,
+            icons: (0..layout.rows.len()).map(|i| view.rows.get(first + i).map_or(0, |r| icon_id(icons, &r.app_key))).collect(),
+            sel_icon: view.selected.and_then(|i| view.rows.get(i)).map_or(0, |r| icon_id(icons, &r.app_key)),
+        });
+        true
+    }
+
+    fn set_cloak(&self, on: bool) {
+        let v = BOOL::from(on);
+        // SAFETY: our own window; pointer to a live BOOL of the size passed.
+        let _ = unsafe { DwmSetWindowAttribute(self.hwnd, DWMWA_CLOAK, &v as *const BOOL as _, 4) };
+    }
+
+    /// Positions, paints and shows the window (topmost, no activation). Must be fast:
     /// no enumeration, no icon loading, no allocation-heavy work.
-    pub fn show(&mut self, view: &ViewModel, icons: &IconCache) {
-        unimplemented!("SwitcherWindow::show (owner: ui)")
+    pub fn show<I: IconLookup + ?Sized>(&mut self, view: &ViewModel, icons: &I) {
+        let t0 = now_qpc();
+        // SAFETY: killing our own timer (no-op if not armed).
+        let _ = unsafe { KillTimer(Some(self.hwnd), window::TIMER_RELEASE_SURFACE) };
+        self.refresh_palette();
+        let (wa, scale) = self.target_monitor();
+        self.work_area = wa;
+        if scale != self.scale {
+            self.scale = scale;
+            let _ = self.renderer.set_scale(scale);
+        }
+        let layout = self.compute(view, wa, scale);
+        let full = [Rect::new(0, 0, layout.window.w, layout.window.h)];
+        self.render(view, &layout, icons, &full);
+        self.preview.place(layout.preview);
+        let win = layout.window;
+        *self.shared.layout.borrow_mut() = layout;
+        window::park_pointer(&self.shared);
+        // Cloaked while it is resized and painted so DWM never composes a stale frame.
+        self.set_cloak(true);
+        // SAFETY: our own window; plain value arguments.
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), win.x, win.y, win.w, win.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            let _ = UpdateWindow(self.hwnd);
+        }
+        self.set_cloak(false);
+        self.visibility = Visibility::Shown;
+        let us = self.us_since(t0);
+        push_sample(&mut self.perf.show_us, us);
+        self.perf.last_damage_fraction = 1.0;
     }
 
-    /// Repaints with a new view (selection, filter, list change).
-    pub fn redraw(&mut self, view: &ViewModel, icons: &IconCache) {
-        unimplemented!("SwitcherWindow::redraw (owner: ui)")
+    /// Repaints with a new view (selection, filter, list change, icon arrived).
+    /// Only the parts that changed are painted.
+    pub fn redraw<I: IconLookup + ?Sized>(&mut self, view: &ViewModel, icons: &I) {
+        if self.visibility == Visibility::Hidden {
+            return;
+        }
+        let t0 = now_qpc();
+        self.refresh_palette();
+        let layout = self.compute(view, self.work_area, self.scale);
+        let resized = self.drawn.as_ref().is_none_or(|d| d.layout.window != layout.window);
+        let damage = self.damage(view, &layout, icons);
+        if damage.is_empty() {
+            return;
+        }
+        self.render(view, &layout, icons, &damage);
+        self.preview.place(layout.preview);
+        let win = layout.window;
+        *self.shared.layout.borrow_mut() = layout;
+        // SAFETY: our own window; rect pointers are live locals.
+        unsafe {
+            if resized {
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), win.x, win.y, win.w, win.h, SWP_NOACTIVATE);
+            }
+            for r in &damage {
+                let rc = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
+                let _ = InvalidateRect(Some(self.hwnd), Some(&rc), false);
+            }
+            let _ = UpdateWindow(self.hwnd);
+        }
+        let area: i64 = damage.iter().map(|r| r.w as i64 * r.h as i64).sum();
+        self.perf.last_damage_fraction = area as f32 / (win.w as f32 * win.h as f32).max(1.0);
+        let us = self.us_since(t0);
+        push_sample(&mut self.perf.redraw_us, us);
     }
 
-    /// Hides the window (releases nothing; it is reused).
+    /// Rectangles that differ between what was drawn and what `view` needs.
+    fn damage<I: IconLookup + ?Sized>(&self, view: &ViewModel, layout: &Layout, icons: &I) -> Vec<Rect> {
+        let full = vec![Rect::new(0, 0, layout.window.w, layout.window.h)];
+        let Some(d) = &self.drawn else { return full };
+        if d.layout.window.w != layout.window.w
+            || d.layout.window.h != layout.window.h
+            || d.layout.visible != layout.visible
+            || d.layout.list != layout.list
+            || d.layout.preview_area != layout.preview_area
+        {
+            return full;
+        }
+        let mut out = Vec::new();
+        let (old, new) = (&d.view, view);
+        if old.query != new.query || old.total != new.total || old.rows.len() != new.rows.len() {
+            out.push(layout.search);
+        }
+        if old.rows.is_empty() != new.rows.is_empty() {
+            return full;
+        }
+        let first = layout.visible.start;
+        for (i, r) in layout.rows.iter().enumerate() {
+            let k = first + i;
+            let changed = old.rows.get(k) != new.rows.get(k)
+                || (old.selected == Some(k)) != (new.selected == Some(k))
+                || d.icons.get(i).copied().unwrap_or(0) != new.rows.get(k).map_or(0, |row| icon_id(icons, &row.app_key));
+            if changed {
+                out.push(*r);
+            }
+        }
+        let old_sel = old.selected.and_then(|i| old.rows.get(i));
+        let new_sel = new.selected.and_then(|i| new.rows.get(i));
+        let sel_icon = new_sel.map_or(0, |r| icon_id(icons, &r.app_key));
+        if old_sel != new_sel
+            || d.preview != self.preview.content(layout.preview)
+            || d.layout.preview != layout.preview
+            || d.sel_icon != sel_icon
+        {
+            out.push(layout.preview_area);
+        }
+        out
+    }
+
+    /// Hides the window (releases nothing now; the pixel surface is released a
+    /// few seconds later if the switcher is not shown again).
     pub fn hide(&mut self) {
-        unimplemented!("SwitcherWindow::hide (owner: ui)")
+        // SAFETY: our own window; plain value arguments.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            SetTimer(Some(self.hwnd), window::TIMER_RELEASE_SURFACE, window::SURFACE_KEEP_MS, None);
+        }
+        self.visibility = Visibility::Hidden;
+        self.drawn = None;
+        self.renderer.trim();
     }
 
     /// Points the live DWM thumbnail at `target`, or removes it.
     pub fn set_preview(&mut self, target: Option<WindowId>) {
-        unimplemented!("SwitcherWindow::set_preview (owner: ui)")
+        self.preview.set(self.hwnd, target);
+        if self.visibility == Visibility::Shown {
+            // Place it now; the Redraw that follows repaints the frame around it.
+            let area = self.shared.layout.borrow().preview_area;
+            let dest = self.preview.source_size().map(|s| layout::aspect_fit(s, layout::preview_box(area, self.scale)));
+            self.preview.place(dest);
+        }
     }
 
     /// Theme or system colours changed.
     pub fn set_theme(&mut self, theme: Theme) {
-        unimplemented!("SwitcherWindow::set_theme (owner: ui)")
+        self.theme = theme;
+        self.shared.palette.set(PaletteState::Stale);
+        self.refresh_palette();
+    }
+}
+
+impl Drop for SwitcherWindow {
+    fn drop(&mut self) {
+        self.preview = Preview::Empty;
+        // SAFETY: destroying our own window on its own thread.
+        let _ = unsafe { DestroyWindow(self.hwnd) };
     }
 }

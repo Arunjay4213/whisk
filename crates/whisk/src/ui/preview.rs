@@ -1,1 +1,157 @@
-//! Live preview through DwmRegisterThumbnail / DwmUpdateThumbnailProperties. Never captures or stores window images. Owner: ui.
+//! Live preview through DwmRegisterThumbnail / DwmUpdateThumbnailProperties.
+//! Never captures or stores window images. Owner: ui.
+//!
+//! DWM draws the thumbnail on top of our window's content, in its own process,
+//! so a live preview costs this process no pixel memory at all. The source is
+//! cropped to the window's visible frame (`DWMWA_EXTENDED_FRAME_BOUNDS`) so the
+//! invisible resize borders of Windows 11 windows do not show up as a gap.
+
+use whisk_core::WindowId;
+use whisk_core::layout::Rect;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_SOURCECLIENTAREAONLY,
+    DWM_TNP_VISIBLE, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute, DwmQueryThumbnailSourceSize,
+    DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow};
+use windows::core::BOOL;
+
+use super::renderer::PreviewContent;
+
+/// A registered thumbnail.
+#[derive(Debug)]
+pub struct Live {
+    thumb: isize,
+    target: WindowId,
+    /// Visible part of the source window, in source-window coordinates.
+    crop: RECT,
+}
+
+/// What the preview shows now.
+#[derive(Debug)]
+pub enum Preview {
+    /// No window selected.
+    Empty,
+    /// A DWM thumbnail of `target`.
+    Live(Live),
+    /// The target is minimised: the renderer draws the icon-and-title card.
+    Minimized(WindowId),
+    /// The thumbnail could not be registered (window vanished or protected).
+    Unavailable(WindowId),
+}
+
+fn hwnd(id: WindowId) -> HWND {
+    HWND(id.0 as usize as *mut _)
+}
+
+impl Preview {
+    pub fn target(&self) -> Option<WindowId> {
+        match self {
+            Preview::Empty => None,
+            Preview::Live(l) => Some(l.target),
+            Preview::Minimized(t) | Preview::Unavailable(t) => Some(*t),
+        }
+    }
+
+    /// Points the preview at `target` (registering a thumbnail on `dest`), or clears it.
+    /// Re-pointing at the same live target keeps the existing registration.
+    pub fn set(&mut self, dest: HWND, target: Option<WindowId>) {
+        let Some(t) = target else {
+            *self = Preview::Empty;
+            return;
+        };
+        let src = hwnd(t);
+        // SAFETY: IsIconic/IsWindow accept any HWND value, including stale ones.
+        let (minimized, alive) = unsafe { (IsIconic(src).as_bool(), IsWindow(Some(src)).as_bool()) };
+        if let Preview::Live(l) = self
+            && l.target == t
+            && !minimized
+        {
+            return;
+        }
+        *self = Preview::Empty; // drops (unregisters) any previous thumbnail first
+        *self = if !alive {
+            Preview::Unavailable(t)
+        } else if minimized {
+            Preview::Minimized(t)
+        } else {
+            // SAFETY: both HWNDs are plain values; DWM validates them and fails cleanly.
+            match unsafe { DwmRegisterThumbnail(dest, src) } {
+                Ok(thumb) => Preview::Live(Live { thumb, target: t, crop: visible_crop(src, thumb) }),
+                Err(_) => Preview::Unavailable(t),
+            }
+        };
+    }
+
+    /// Size of the visible source area for layout's aspect fit.
+    pub fn source_size(&self) -> Option<(i32, i32)> {
+        match self {
+            Preview::Live(l) => Some((l.crop.right - l.crop.left, l.crop.bottom - l.crop.top)),
+            _ => None,
+        }
+    }
+
+    /// Shows the thumbnail at `dest` (client coordinates of our window), or hides it.
+    pub fn place(&self, dest: Option<Rect>) {
+        let Preview::Live(l) = self else { return };
+        let props = match dest {
+            Some(d) if d.w > 0 && d.h > 0 => DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
+                rcDestination: RECT { left: d.x, top: d.y, right: d.right(), bottom: d.bottom() },
+                rcSource: l.crop,
+                opacity: 255,
+                fVisible: BOOL::from(true),
+                fSourceClientAreaOnly: BOOL::from(false),
+            },
+            _ => DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_VISIBLE, fVisible: BOOL::from(false), ..Default::default() },
+        };
+        // SAFETY: l.thumb is a live registration owned by self; props is a live local.
+        let _ = unsafe { DwmUpdateThumbnailProperties(l.thumb, &props) };
+    }
+
+    /// What the renderer should draw for this preview, given the thumbnail rectangle.
+    pub fn content(&self, thumb_rect: Option<Rect>) -> PreviewContent {
+        match self {
+            Preview::Empty => PreviewContent::Nothing,
+            Preview::Live(_) => match thumb_rect {
+                Some(r) if r.w > 0 && r.h > 0 => PreviewContent::Live(r),
+                _ => PreviewContent::Unavailable,
+            },
+            Preview::Minimized(_) => PreviewContent::Minimized,
+            Preview::Unavailable(_) => PreviewContent::Unavailable,
+        }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        // SAFETY: unregisters the registration this struct owns, exactly once.
+        let _ = unsafe { DwmUnregisterThumbnail(self.thumb) };
+    }
+}
+
+/// The visible frame of `src` relative to its window rectangle (drops the
+/// invisible resize borders). Falls back to the full thumbnail source size.
+fn visible_crop(src: HWND, thumb: isize) -> RECT {
+    let mut wr = RECT::default();
+    let mut fb = RECT::default();
+    // SAFETY: out-pointers to live locals of the sizes passed.
+    let ok = unsafe {
+        GetWindowRect(src, &mut wr).is_ok()
+            && DwmGetWindowAttribute(src, DWMWA_EXTENDED_FRAME_BOUNDS, &mut fb as *mut RECT as _, size_of::<RECT>() as u32).is_ok()
+    };
+    // SAFETY: thumb is a live registration.
+    let size = unsafe { DwmQueryThumbnailSourceSize(thumb) }.unwrap_or_default();
+    let full = RECT { left: 0, top: 0, right: size.cx, bottom: size.cy };
+    if !ok || fb.right <= fb.left || fb.bottom <= fb.top {
+        return full;
+    }
+    let crop = RECT {
+        left: (fb.left - wr.left).max(0),
+        top: (fb.top - wr.top).max(0),
+        right: (fb.right - wr.left).min(size.cx.max(wr.right - wr.left)),
+        bottom: (fb.bottom - wr.top).min(size.cy.max(wr.bottom - wr.top)),
+    };
+    if crop.right - crop.left < 8 || crop.bottom - crop.top < 8 { full } else { crop }
+}
