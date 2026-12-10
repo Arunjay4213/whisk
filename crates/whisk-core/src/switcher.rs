@@ -155,7 +155,7 @@ impl Switcher {
         self.scroll
     }
 
-    /// Tell the switcher how many rows fit (from [`layout::rows_that_fit`]) so it can scroll.
+    /// Tell the switcher how many rows fit (the length of `Layout::rows`) so it can scroll.
     /// Takes effect immediately; does not emit effects (the app is about to lay out and paint).
     pub fn set_visible_rows(&mut self, rows: usize) {
         self.visible_rows = rows;

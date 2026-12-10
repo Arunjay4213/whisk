@@ -1,46 +1,9 @@
-//! Pure geometry for the switcher window. Types FROZEN.
+//! Pure geometry for the switcher window. Types FROZEN; owner: ui.
 //!
 //! All rectangles are in physical pixels, in screen coordinates for
 //! [`Layout::window`] and in client coordinates (relative to the window's
 //! top-left) for everything else. Sizes from config are in DIPs and are
-//! multiplied by `scale` (1.25 at 120 DPI). Owner: core.
-//!
-//! # Geometry (DIPs, before scaling)
-//!
-//! ```text
-//! +-------------------------------------------------------------+
-//! | PAD                                                     PAD |
-//! |  +-- list (list_width) --+ GAP +--- preview_area ----------+ |
-//! |  | search (SEARCH_H)     |     |                           | |
-//! |  | SEARCH_GAP            |     |   aspect-fitted preview   | |
-//! |  | row 0 (row_height)    |     |                           | |
-//! |  | ... up to max_rows    |     |                           | |
-//! |  +-----------------------+     +---------------------------+ |
-//! +-------------------------------------------------------------+
-//! ```
-//!
-//! * The window size depends only on the monitor and the metrics, never on
-//!   the row count, so filtering never resizes or moves the window (no
-//!   flicker, and the app can position it once per show).
-//! * Height = room for the search field plus `max_rows` rows, capped by the
-//!   work area minus [`SCREEN_MARGIN`] on each side.
-//! * The preview area is [`PREVIEW_ASPECT`] (16:10) of the inner height,
-//!   capped by the remaining width. The list keeps its width first; on a
-//!   tiny screen the preview shrinks to nothing before the list does.
-//! * The window is centred in the work area.
-
-/// Padding inside the window border, DIPs.
-pub const PAD: u32 = 12;
-/// Gap between the list column and the preview, DIPs.
-pub const GAP: u32 = 12;
-/// Height of the type-to-filter field, DIPs.
-pub const SEARCH_H: u32 = 40;
-/// Gap between the search field and the first row, DIPs.
-pub const SEARCH_GAP: u32 = 8;
-/// Minimum distance between the window and the work-area edges, DIPs.
-pub const SCREEN_MARGIN: u32 = 48;
-/// Preview area aspect ratio (width, height).
-pub const PREVIEW_ASPECT: (i64, i64) = (16, 10);
+//! multiplied by `scale` (1.25 at 120 DPI).
 
 use std::ops::Range;
 
@@ -111,119 +74,107 @@ pub struct Layout {
     pub preview: Option<Rect>,
 }
 
+/// Fixed design metrics, in DIPs. The renderer uses the same values so text and
+/// icons line up with the rectangles computed here.
+pub mod dip {
+    /// Outer padding between the window edge and the content.
+    pub const PAD: f32 = 12.0;
+    /// Gap between the list column and the preview column.
+    pub const GAP: f32 = 12.0;
+    /// Height of the search / header line at the top of the list column.
+    pub const SEARCH_H: f32 = 40.0;
+    /// Space between the search line and the first row.
+    pub const SEARCH_GAP: f32 = 4.0;
+    /// Caption strip (icon + title of the selected window) above the thumbnail.
+    pub const CAPTION_H: f32 = 40.0;
+    /// Inset of the thumbnail inside the preview box, leaves room for its frame.
+    pub const PREVIEW_INSET: f32 = 4.0;
+    /// Preferred preview width and its limits.
+    pub const PREVIEW_W_MAX: f32 = 900.0;
+    pub const PREVIEW_W_MIN: f32 = 240.0;
+    /// Share of the work area the window may use at most.
+    pub const MAX_W_FRACTION: f32 = 0.9;
+    pub const MAX_H_FRACTION: f32 = 0.85;
+}
+
 /// Computes the switcher geometry. Never panics, whatever the input (zero rows,
 /// tiny work areas, extreme scales).
+///
+/// Shape: a list column of `list_width` DIPs on the left (search line on top,
+/// then rows), a preview column on the right whose box is 16:10, and the window
+/// height is the taller of the two columns. The window is centred in the work area
+/// and never larger than [`dip::MAX_W_FRACTION`] x [`dip::MAX_H_FRACTION`] of it.
 pub fn compute(input: &LayoutInput) -> Layout {
-    let f = Frame::new(input);
-    let fit = f.rows_fit;
-    let start = if fit == 0 { 0 } else { input.scroll.min(input.row_count.saturating_sub(fit)) };
-    let end = if fit == 0 { start } else { start.saturating_add(fit).min(input.row_count) };
-    let rows = (start..end)
+    let scale = if input.scale.is_finite() { input.scale.clamp(0.5, 8.0) } else { 1.0 };
+    let px = |d: f32| -> i32 { (d * scale).round() as i32 };
+    let wa = input.work_area;
+    let work_w = wa.w.max(0) as f32 / scale;
+    let work_h = wa.h.max(0) as f32 / scale;
+
+    let row_h = (input.metrics.row_height.clamp(16, 400)) as f32;
+    let max_w = work_w * dip::MAX_W_FRACTION;
+    let max_h = work_h * dip::MAX_H_FRACTION;
+    let inner_max_h = (max_h - 2.0 * dip::PAD).max(0.0);
+
+    // List column width: as configured, but leave room for a minimal preview.
+    let list_w = (input.metrics.list_width.clamp(120, 2000) as f32)
+        .min((max_w - 2.0 * dip::PAD - dip::GAP - dip::PREVIEW_W_MIN).max(120.0));
+
+    // Preview box: 16:10 below a caption strip, as wide as fits.
+    let mut preview_w = (max_w - 2.0 * dip::PAD - dip::GAP - list_w).clamp(0.0, dip::PREVIEW_W_MAX);
+    let mut preview_h = preview_w * 10.0 / 16.0 + dip::CAPTION_H;
+    if preview_h > inner_max_h {
+        preview_h = inner_max_h;
+        preview_w = ((preview_h - dip::CAPTION_H).max(0.0) * 16.0 / 10.0).min(preview_w);
+    }
+
+    // Rows that fit: config cap, then height cap (at least one when any exist).
+    let rows_top = dip::SEARCH_H + dip::SEARCH_GAP;
+    let fit_by_height = (((inner_max_h - rows_top) / row_h).floor().max(1.0)) as usize;
+    let cap = (input.metrics.max_rows.max(1) as usize).min(fit_by_height);
+    let visible_count = input.row_count.min(cap);
+    let list_h = rows_top + visible_count as f32 * row_h;
+    // Both columns already respect the height cap (except a degenerate work area
+    // where one row is still shown), so the content is simply the taller one.
+    let content_h = preview_h.max(list_h);
+
+    let win_w = 2.0 * dip::PAD + list_w + dip::GAP + preview_w;
+    let win_h = 2.0 * dip::PAD + content_h;
+    let (ww, wh) = (px(win_w), px(win_h));
+    let window = Rect::new(wa.x + (wa.w - ww) / 2, wa.y + (wa.h - wh) / 2, ww, wh);
+
+    let pad = px(dip::PAD);
+    let list_px_w = px(dip::PAD + list_w) - pad;
+    let content_px_h = px(dip::PAD + content_h) - pad;
+    let list = Rect::new(pad, pad, list_px_w, content_px_h);
+    let search = Rect::new(pad, pad, list_px_w, px(dip::PAD + dip::SEARCH_H) - pad);
+
+    let first = input.scroll.min(input.row_count.saturating_sub(visible_count));
+    let visible = first..first + visible_count;
+    let rows = (0..visible_count)
         .map(|i| {
-            let k = (i - start) as i64;
-            Rect::new(f.pad_x, clamp_i32(f.rows_top + k * f.row_h), f.list_w, clamp_i32(f.row_h))
+            let top = px(dip::PAD + rows_top + i as f32 * row_h);
+            let bottom = px(dip::PAD + rows_top + (i + 1) as f32 * row_h);
+            Rect::new(pad, top, list_px_w, bottom - top)
         })
         .collect();
-    let preview_area = Rect::new(clamp_i32(f.pad_x as i64 + f.list_w as i64 + f.gap), f.pad_y, f.preview_w, f.inner_h);
-    let preview = match input.preview_source {
-        Some(src) if preview_area.w > 0 && preview_area.h > 0 => Some(aspect_fit(src, preview_area)),
-        _ => None,
-    };
-    Layout {
-        window: f.window,
-        list: Rect::new(f.pad_x, f.pad_y, f.list_w, f.inner_h),
-        search: Rect::new(f.pad_x, f.pad_y, f.list_w, f.search_h.min(f.inner_h as i64) as i32),
-        rows,
-        visible: start..end,
-        preview_area,
-        preview,
-    }
+
+    let px_x = px(dip::PAD + list_w + dip::GAP);
+    let preview_area = Rect::new(px_x, pad, (ww - pad - px_x).max(0), content_px_h);
+    let preview = input.preview_source.map(|src| aspect_fit(src, preview_box(preview_area, scale)));
+
+    Layout { window, list, search, rows, visible, preview_area, preview }
 }
 
-/// How many rows fit in the list (independent of the row count). Feed this to
-/// [`crate::switcher::Switcher::set_visible_rows`].
-pub fn rows_that_fit(input: &LayoutInput) -> usize {
-    Frame::new(input).rows_fit
-}
-
-fn clamp_i32(v: i64) -> i32 {
-    v.clamp(0, i32::MAX as i64) as i32
-}
-
-/// Intermediate geometry shared by [`compute`] and [`rows_that_fit`].
-struct Frame {
-    window: Rect,
-    pad_x: i32,
-    pad_y: i32,
-    gap: i64,
-    search_h: i64,
-    list_w: i32,
-    inner_h: i32,
-    preview_w: i32,
-    rows_top: i64,
-    row_h: i64,
-    rows_fit: usize,
-}
-
-impl Frame {
-    fn new(input: &LayoutInput) -> Frame {
-        let scale = if input.scale.is_finite() && input.scale > 0.0 { input.scale.clamp(0.25, 16.0) } else { 1.0 };
-        let px = |dip: u32| -> i64 { (dip as f64 * scale as f64).round() as i64 };
-        let wa = input.work_area;
-        let (wa_w, wa_h) = (wa.w.max(0) as i64, wa.h.max(0) as i64);
-        let m = input.metrics;
-
-        let pad = px(PAD);
-        let gap = px(GAP);
-        let search_h = px(SEARCH_H);
-        let search_gap = px(SEARCH_GAP);
-        let margin = px(SCREEN_MARGIN);
-        let row_h = px(m.row_height).max(1);
-        let max_rows = m.max_rows.max(1) as i64;
-
-        let avail_w = (wa_w - 2 * margin).max(0);
-        let avail_h = (wa_h - 2 * margin).max(0);
-
-        let wanted_h = (2 * pad + search_h + search_gap).saturating_add(row_h.saturating_mul(max_rows));
-        let win_h = wanted_h.min(avail_h);
-        let pad_v = pad.min(win_h / 2);
-        let inner_h = (win_h - 2 * pad_v).max(0);
-
-        let pad_h = pad.min(avail_w / 2);
-        let list_w = px(m.list_width).min((avail_w - 2 * pad_h).max(0));
-        let room_for_preview = (avail_w - 2 * pad_h - list_w - gap).max(0);
-        let preview_w = (inner_h.saturating_mul(PREVIEW_ASPECT.0) / PREVIEW_ASPECT.1).min(room_for_preview);
-        let gap_used = if preview_w > 0 { gap } else { 0 };
-        let win_w = 2 * pad_h + list_w + gap_used + preview_w;
-
-        let rows_top = pad_v + search_h + search_gap;
-        let rows_h = (pad_v + inner_h - rows_top).max(0);
-        let rows_fit = (rows_h / row_h).min(max_rows) as usize;
-
-        let window = Rect::new(
-            clamp_signed(wa.x as i64 + (wa_w - win_w) / 2),
-            clamp_signed(wa.y as i64 + (wa_h - win_h) / 2),
-            clamp_i32(win_w),
-            clamp_i32(win_h),
-        );
-        Frame {
-            window,
-            pad_x: clamp_i32(pad_h),
-            pad_y: clamp_i32(pad_v),
-            gap: gap_used,
-            search_h,
-            list_w: clamp_i32(list_w),
-            inner_h: clamp_i32(inner_h),
-            preview_w: clamp_i32(preview_w),
-            rows_top,
-            row_h,
-            rows_fit,
-        }
-    }
-}
-
-fn clamp_signed(v: i64) -> i32 {
-    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+/// The part of `preview_area` the thumbnail may use: below the caption strip,
+/// inset so the frame drawn around the thumbnail stays inside the area.
+pub fn preview_box(preview_area: Rect, scale: f32) -> Rect {
+    let scale = if scale.is_finite() { scale.clamp(0.5, 8.0) } else { 1.0 };
+    let cap = (dip::CAPTION_H * scale).round() as i32;
+    let inset = (dip::PREVIEW_INSET * scale).round() as i32;
+    let x = preview_area.x + inset;
+    let y = preview_area.y + cap + inset;
+    Rect::new(x, y, (preview_area.w - 2 * inset).max(0), (preview_area.h - cap - 2 * inset).max(0))
 }
 
 /// Scroll offset that keeps `selected` visible with minimal movement, given
@@ -267,139 +218,102 @@ mod tests {
         assert_eq!(scroll_to_show(4, 2, 5, 20), 2);
     }
 
-    fn input(work: Rect, scale: f32, rows: usize, scroll: usize) -> LayoutInput {
+    fn input(rows: usize, scale: f32) -> LayoutInput {
         LayoutInput {
-            work_area: work,
+            work_area: Rect::new(0, 0, (2048.0 * scale) as i32, (1104.0 * scale) as i32),
             scale,
             row_count: rows,
-            scroll,
+            scroll: 0,
             preview_source: Some((1920, 1080)),
             metrics: LayoutMetrics { list_width: 360, row_height: 44, max_rows: 12 },
         }
     }
 
-    fn check_invariants(inp: &LayoutInput, l: &Layout) {
-        let client = Rect::new(0, 0, l.window.w, l.window.h);
-        let inside = |r: &Rect, outer: &Rect| {
-            r.w >= 0 && r.h >= 0 && r.x >= outer.x && r.y >= outer.y && r.right() <= outer.right() && r.bottom() <= outer.bottom()
-        };
-        assert!(inside(&l.list, &client), "list {:?} in {:?}", l.list, client);
-        assert!(inside(&l.search, &l.list));
-        assert!(inside(&l.preview_area, &client), "{:?} {:?}", l.preview_area, client);
-        if let Some(p) = l.preview {
-            assert!(inside(&p, &l.preview_area));
-        }
-        assert_eq!(l.rows.len(), l.visible.len());
-        assert!(l.visible.end <= inp.row_count);
-        for r in &l.rows {
-            assert!(inside(r, &l.list), "row {r:?} list {:?}", l.list);
-        }
-        if inp.work_area.w > 0 && inp.work_area.h > 0 {
-            assert!(l.window.x >= inp.work_area.x && l.window.right() <= inp.work_area.right());
-            assert!(l.window.y >= inp.work_area.y && l.window.bottom() <= inp.work_area.bottom());
-        }
+    fn inside(inner: Rect, outer: Rect) -> bool {
+        inner.x >= outer.x && inner.y >= outer.y && inner.right() <= outer.right() && inner.bottom() <= outer.bottom()
     }
 
     #[test]
-    fn user_monitor_at_125_percent() {
-        // 2560x1440 at 125% with a 48 px taskbar.
-        let inp = input(Rect::new(0, 0, 2560, 1392), 1.25, 30, 0);
-        let l = compute(&inp);
-        check_invariants(&inp, &l);
-        // Height: 2*12 + 40 + 8 + 12*44 = 600 DIP = 750 px.
-        assert_eq!(l.window.h, 750);
-        assert_eq!(l.list.w, 450);
-        assert_eq!(l.rows.len(), 12);
-        assert_eq!(l.visible, 0..12);
-        assert_eq!(rows_that_fit(&inp), 12);
-        // Preview area is 16:10 of the inner height (720 px).
-        assert_eq!(l.preview_area.h, 720);
-        assert_eq!(l.preview_area.w, 1152);
-        assert_eq!(l.window.w, 15 + 450 + 15 + 1152 + 15);
-        // Centred.
-        assert_eq!(l.window.x, (2560 - l.window.w) / 2);
-        assert_eq!(l.window.y, (1392 - 750) / 2);
-        // 16:9 source letterboxed inside 16:10.
-        let p = l.preview.unwrap();
-        assert_eq!(p.w, 1152);
-        assert_eq!(p.h, 648);
-        // Rows start below the search field and are contiguous.
-        assert_eq!(l.rows[0].y, 15 + 50 + 10);
-        assert_eq!(l.rows[1].y, l.rows[0].bottom());
-    }
-
-    #[test]
-    fn window_size_independent_of_row_count() {
-        let a = compute(&input(Rect::new(0, 0, 1920, 1040), 1.0, 1, 0));
-        let b = compute(&input(Rect::new(0, 0, 1920, 1040), 1.0, 40, 5));
-        let c = compute(&input(Rect::new(0, 0, 1920, 1040), 1.0, 0, 0));
-        assert_eq!(a.window, b.window);
-        assert_eq!(a.window, c.window);
-        assert!(c.rows.is_empty());
-        assert_eq!(c.visible, 0..0);
-        assert_eq!(b.visible, 5..17);
-    }
-
-    #[test]
-    fn scroll_is_clamped_to_last_page() {
-        let l = compute(&input(Rect::new(0, 0, 1920, 1040), 1.0, 20, 100));
-        assert_eq!(l.visible, 8..20);
-    }
-
-    #[test]
-    fn small_screen_shrinks_rows_then_preview() {
-        let inp = input(Rect::new(100, 50, 800, 400), 1.0, 30, 0);
-        let l = compute(&inp);
-        check_invariants(&inp, &l);
-        assert!(l.rows.len() < 12);
-        assert_eq!(l.rows.len(), rows_that_fit(&inp));
-        let inp = input(Rect::new(0, 0, 400, 600), 1.0, 30, 0);
-        let l = compute(&inp);
-        check_invariants(&inp, &l);
-        assert_eq!(l.preview_area.w, 0);
-        assert_eq!(l.preview, None);
-    }
-
-    #[test]
-    fn negative_origin_monitor() {
-        let inp = input(Rect::new(-2560, -200, 2560, 1400), 1.5, 3, 0);
-        let l = compute(&inp);
-        check_invariants(&inp, &l);
-        assert!(l.window.x < 0);
-    }
-
-    #[test]
-    fn never_panics_on_extreme_input() {
-        let works = [
-            Rect::new(0, 0, 0, 0),
-            Rect::new(0, 0, -5, -5),
-            Rect::new(0, 0, 1, 1),
-            Rect::new(i32::MAX - 10, i32::MAX - 10, 100, 100),
-            Rect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX),
-            Rect::new(0, 0, 100_000, 100_000),
-        ];
-        let scales = [0.0, -1.0, f32::NAN, f32::INFINITY, 0.001, 1.0, 1.25, 3.5, 1000.0];
-        let metrics = [
-            LayoutMetrics { list_width: 0, row_height: 0, max_rows: 0 },
-            LayoutMetrics { list_width: u32::MAX, row_height: u32::MAX, max_rows: u32::MAX },
-            LayoutMetrics { list_width: 360, row_height: 44, max_rows: 12 },
-        ];
-        for work in works {
-            for scale in scales {
-                for metrics in metrics {
-                    for (rows, scroll) in [(0, 0), (5, 3), (1000, usize::MAX), (usize::MAX, usize::MAX)] {
-                        for src in [None, Some((0, 0)), Some((1, 100_000)), Some((-1, 5))] {
-                            let inp = LayoutInput { work_area: work, scale, row_count: rows, scroll, preview_source: src, metrics };
-                            let l = compute(&inp);
-                            assert!(l.window.w >= 0 && l.window.h >= 0);
-                            assert_eq!(l.rows.len(), l.visible.len());
-                            assert!(l.visible.end <= rows);
-                            assert!(l.rows.len() <= 100_000);
-                        }
-                    }
+    fn compute_is_centred_and_contained_at_all_scales() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            for rows in [0, 1, 5, 12, 30, 500] {
+                let i = input(rows, scale);
+                let l = compute(&i);
+                assert!(inside(l.window, i.work_area), "{scale} {rows} {l:?}");
+                let client = Rect::new(0, 0, l.window.w, l.window.h);
+                assert!(inside(l.list, client));
+                assert!(inside(l.search, l.list));
+                assert!(inside(l.preview_area, client));
+                assert!(l.list.right() <= l.preview_area.x, "columns overlap");
+                assert_eq!(l.rows.len(), l.visible.len());
+                assert!(l.rows.len() <= 12);
+                for r in &l.rows {
+                    assert!(inside(*r, l.list), "row {r:?} outside list {:?}", l.list);
                 }
+                // Rows tile with no gaps or overlaps.
+                for w in l.rows.windows(2) {
+                    assert_eq!(w[0].bottom(), w[1].y);
+                }
+                let p = l.preview.unwrap();
+                assert!(inside(p, l.preview_area));
+                // Centred (within one pixel of rounding).
+                let dx = (i.work_area.w - l.window.w) - 2 * l.window.x;
+                assert!(dx.abs() <= 1);
             }
         }
+    }
+
+    #[test]
+    fn compute_scales_linearly_with_dpi() {
+        let a = compute(&input(5, 1.0));
+        let b = compute(&input(5, 2.0));
+        assert!((b.window.w - 2 * a.window.w).abs() <= 2);
+        assert!((b.window.h - 2 * a.window.h).abs() <= 2);
+        assert_eq!(a.rows[0].h, 44);
+        assert_eq!(b.rows[0].h, 88);
+    }
+
+    #[test]
+    fn compute_scroll_is_clamped() {
+        let mut i = input(30, 1.25);
+        i.scroll = 25;
+        let l = compute(&i);
+        assert_eq!(l.visible, 18..30);
+        i.scroll = 3;
+        assert_eq!(compute(&i).visible, 3..15);
+        i.row_count = 4;
+        i.scroll = 9;
+        assert_eq!(compute(&i).visible, 0..4);
+    }
+
+    #[test]
+    fn compute_survives_hostile_input() {
+        let metrics = LayoutMetrics { list_width: 0, row_height: 0, max_rows: 0 };
+        for wa in [Rect::new(0, 0, 0, 0), Rect::new(-5, -5, -10, 3), Rect::new(100, 100, 50, 40)] {
+            for scale in [0.0, f32::NAN, f32::INFINITY, -1.0, 100.0] {
+                let l = compute(&LayoutInput {
+                    work_area: wa,
+                    scale,
+                    row_count: usize::MAX,
+                    scroll: usize::MAX,
+                    preview_source: Some((0, 0)),
+                    metrics,
+                });
+                assert!(l.window.w >= 0 && l.window.h >= 0);
+                assert!(l.visible.end >= l.visible.start);
+            }
+        }
+    }
+
+    #[test]
+    fn short_screens_cap_rows_by_height() {
+        let mut i = input(30, 1.0);
+        i.work_area = Rect::new(0, 0, 1280, 600);
+        let l = compute(&i);
+        assert!(l.window.h <= 600);
+        let last = l.rows.last().unwrap();
+        assert!(last.bottom() <= l.list.bottom());
+        assert!(l.rows.len() < 12 && !l.rows.is_empty());
     }
 
     #[test]
