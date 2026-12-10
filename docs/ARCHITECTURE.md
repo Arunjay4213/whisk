@@ -42,7 +42,7 @@ The live preview is the DWM thumbnail API (`DwmRegisterThumbnail`); Whisk never 
 
 | Crate | What | Rules |
 |---|---|---|
-| `crates/whisk-core` | Pure logic: model, commands, key filter, switcher state machine, view model, search, layout, config | `#![forbid(unsafe_code)]`, no OS dependencies, no external crates, unit-tested natively on devbox |
+| `crates/whisk-core` | Pure logic: model, commands, key filter, switcher state machine, view model, search, layout, config | `#![forbid(unsafe_code)]`, no OS dependencies, no external crates, unit-tested natively on the Linux build host |
 | `crates/whisk` | The Windows binary on the `windows` crate (0.101.0, pinned), no GUI framework | `unsafe` only at FFI boundaries, every block with a `// SAFETY:` comment |
 | `crates/whisk-testwin` | Test-window helper exe for end-to-end tests | testkit owns it |
 
@@ -54,22 +54,23 @@ State is explicit everywhere: named enum states and named transitions, never com
   Window lists are always MRU order: index 0 is the foreground window, index 1 is the quick-tap target.
 - `command`: `Command` = `Open { reverse }`, `Next`, `Prev`, `First`, `Last`, `Commit`, `Cancel`, `CloseSelected`, `SameAppNext`, `Char(char)`, `Backspace`, `Hover(usize)`, `Click(usize)`, `WindowsChanged`, `ShowDelayElapsed`.
   `Command::encode()` packs a command into (WPARAM, LPARAM) without allocating; `Command::decode()` reverses it.
-- `keyfilter`: `KeyFilter` (states `FilterState::Idle` and `FilterState::Session`) is fed `KeyEvent { vk, direction, source }` and returns `KeyVerdict { swallow, command }`.
-  Alt+Tab opens (Shift reverses; Ctrl or Win held means pass through).
-  While a session is open: Tab/Shift+Tab, arrows, Home/End, Enter, Esc, Delete or the close key (Q), backtick (same app), Backspace and printable characters are swallowed and become Commands.
-  Releasing Alt commits.
-  Everything else passes through untouched.
+- `keyfilter`: `KeyFilter` (states `FilterState::Idle`, `FilterState::Session` (held, Alt+Tab) and `FilterState::Sticky` (Ctrl+Alt+Tab)) is fed `KeyEvent { vk, direction, source }` and returns `KeyVerdict { swallow, command }`.
+  Alt+Tab opens a held session (Shift reverses; Win held means pass through).
+  Ctrl+Alt+Tab opens a sticky session that stays open after every key is released; Enter switches, Esc cancels, a click on a row switches and a click outside the panel cancels. AltGr (synthetic left Ctrl + right Alt) never opens it.
+  While a session is open: Tab/Shift+Tab, arrows, Home/End, PageUp/PageDown, Enter, Esc, Delete or the close key (Q, held sessions only; in a sticky session Q is a letter), backtick (same app), Backspace and printable characters are swallowed and become Commands.
+  The session is modal for the keyboard: every other key is swallowed too (so Alt+F4 never closes the window under the switcher), except system keys (Print Screen, volume, media, launch, Sleep), Win chords, and in a sticky session Ctrl chords that are not switcher keys.
+  Releasing Alt commits a held session.
   Modifier events are never swallowed, and a key-up is swallowed exactly when its key-down was, so no modifier or key can be left logically stuck.
   `KeySource::OwnInjection` (Whisk's own `SendInput`, tagged with `OWN_INJECTION_TAG` in `dwExtraInfo`) always passes and never changes state.
   Other injected input is accepted by default (`InjectedPolicy::Accept`) so remappers and e2e tests work.
-  `KeyFilter::resync()` recovers if the OS dropped events (hook timeout).
+  `KeyFilter::resync_keys(is_down)` recovers if the OS dropped events (hook timeout, secure desktop, elevated foreground window); `reset(is_down)` starts over from the real key state. Both record only side-specific modifier codes (`SIDE_MODIFIERS`), because the hook never delivers a release for a generic code.
   Every key is in one of three named states, `HeldKey::{Released, DownPassed, DownSwallowed}`, kept in two fixed 256-bit sets (no allocation).
   A key's first down decides its class; its auto-repeats and its up keep that class.
   Commit, Cancel and CloseSelected never repeat (holding Q closes one window); Tab, arrows, Backspace and characters do.
   Additions: `MENU_MASK_VK` (0xE8) and `KeyVerdict::needs_menu_mask()` (the hook thread injects vkE8 when a session opens so the Alt release never opens an app's menu bar), `resync_keys(is_down)`, `end_session()` (the UI ended a session by itself), `reset(mods)` (session lock, hung-UI bypass; returns Cancel if a session was open), `held()`, `all_released()`, `config()`, `set_config()`.
   **Close key decision:** Q closes by default as specified, which means Q cannot be typed into the filter; `close_key = "delete"` in config frees Q for typing.
   Type-to-filter characters are mapped with a US layout table (`printable_char`); other text keys are swallowed but produce no command.
-- `switcher`: `Switcher` with `Phase::{Hidden, Pending, Visible}`, fed `handle(Command, &[WindowInfo])`, returns `Vec<Effect>`.
+- `switcher`: `Switcher` with `Phase::{Hidden, Pending, Visible, Sticky}`, fed `handle(Command, &[WindowInfo])`, returns `Vec<Effect>`.
   The transition table is in the module docs.
   A quick Alt+Tab tap switches to the previous window even if the UI never became visible.
 - `Effect`: `Show`, `Hide`, `Redraw`, `SetPreview(Option<WindowId>)`, `Activate(WindowId)`, `Close(WindowId)`, `StartShowTimer { delay_ms }`.
@@ -128,9 +129,9 @@ The exe uses the GUI subsystem (no console flash); CLI modes attach to the paren
 
 ## Toolchain
 
-Whisk is cross-compiled on devbox (Linux arm64) for `aarch64-pc-windows-msvc`.
+Whisk is cross-compiled on a Linux arm64 build host, reached over ssh (its ssh name is `$WHISK_BUILD_HOST` in the scripts), for `aarch64-pc-windows-msvc`.
 
-- Linker: `rust-lld` (ships with rustup) in its lld-link flavour; set in `.cargo/config.toml`.
+- Linker: `rust-lld` (ships with rustup) in its lld-link flavour; set in `.cargo/config.toml`. It finds the import libraries through `LIB`, set by `tools/xwin-env.sh` (`$XWIN_DIR`, default `~/.local/share/xwin`), so no path in the repo depends on the user name.
 - Windows SDK and MSVC CRT: downloaded and unpacked by `xwin 0.10.0` (prebuilt, `~/.local/bin/xwin`) into `~/.local/share/xwin` with `xwin --accept-license --arch aarch64 splat --output ~/.local/share/xwin`.
 - CRT: statically linked (`+crt-static`), so the exe needs no VC++ redistributable.
 - Resources: lld-link cannot embed a manifest without `mt.exe`, but it accepts `.res` files, so `crates/whisk/build.rs` writes the `.res` binary format directly (manifest now; icon and version info next, owner shell).
@@ -141,44 +142,44 @@ Whisk is cross-compiled on devbox (Linux arm64) for `aarch64-pc-windows-msvc`.
 
 ## Commands
 
-Inner loop on devbox (seconds):
+Inner loop on the build host (seconds):
 
 ```
 export PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH
-cd ~/projects/whisk-wt/<key>
+cd <your worktree>
 cargo tcore                      # whisk-core unit tests, native Linux
 cargo ccore                      # check whisk-core only
 cargo check -p whisk             # check the Windows binary (target from .cargo/config.toml)
 cargo clippy -p whisk            # lints, including undocumented unsafe blocks
 ```
 
-Build on devbox (about 45 s cold, faster with sccache warm):
+Build on the build host (about 45 s cold, faster with sccache warm):
 
 ```
 tools/build.sh            # release; prints path, PE machine (must be 0xaa64) and size
 tools/build.sh dev        # debug build
 ```
 
-Deploy on the laptop (WSL), from a checkout of this repo or by copying the script:
+Deploy on the Windows machine (in WSL), from a checkout of this repo:
 
 ```
-ssh devbox cat projects/whisk/tools/deploy.sh > /tmp/whisk-deploy.sh
-bash /tmp/whisk-deploy.sh <key> ~/projects/whisk-wt/<key>
-# -> /mnt/c/Users/arunj/AppData/Local/Whisk/dev/<key>/whisk.exe (+ whisk-testwin.exe)
+WHISK_BUILD_HOST=<ssh name of the build host> bash tools/deploy.sh <key> projects/whisk-wt/<key>
+# -> %LOCALAPPDATA%\Whisk\dev\<key>\whisk.exe (+ whisk-testwin.exe); WHISK_DEV_DIR overrides the folder
 ```
 
-Run on the laptop:
+Run on the Windows machine:
 
 ```
-/mnt/c/Users/arunj/AppData/Local/Whisk/dev/<key>/whisk.exe --version
-flock -w 900 /tmp/whisk-desktop.lock /mnt/c/Users/arunj/AppData/Local/Whisk/dev/<key>/whisk.exe --demo --instance <key>
+. tools/devpaths.sh; d="$(whisk_dev_root)/<key>"
+"$d/whisk.exe" --version
+flock -w 900 /tmp/whisk-desktop.lock "$d/whisk.exe" --demo --instance <key>
 ```
 
 Desktop rules for every GUI test: hold `flock -w 900 /tmp/whisk-desktop.lock` for under 90 s, use `--instance <key>`, touch only windows you or `whisk-testwin` created, restore the previous foreground window, end with quit and verify by process list that no `whisk.exe` you started is alive.
 
 ## Worktree convention
 
-Owners work in `devbox:~/projects/whisk-wt/<key>` on branch `mod/<key>` created from `main`:
+Owners work in `~/projects/whisk-wt/<key>` on the build host, on branch `mod/<key>` created from `main`:
 
 ```
 cd ~/projects/whisk && git worktree add ../whisk-wt/<key> -b mod/<key> main
@@ -240,7 +241,9 @@ One function, `App::dispatch(cmd, source)`, takes every command: from the hook (
 Before an Open from Hidden it calls `WindowCache::revalidate()` (titles, minimised state; 26-70 us).
 It runs the switcher's effects in the order given: Show (set visible rows from the layout, paint, `bench::probe::frame_presented`), Redraw, Hide, SetPreview, Activate (`activate::activate_window`, failures logged), Close (`WM_CLOSE`), StartShowTimer (one fixed router timer id).
 When a session ends because of the mouse or the control pipe, the hook thread is told (`HookThread::end_session`) so Tab and letters are not swallowed while Alt is still held.
-Every `WM_WHISK_COMMAND` is acknowledged with `hook::ack_command()`, which keeps the hook's hung-UI fallback armed.
+Commands from the hook arrive as `WM_WHISK_HOOK_COMMAND` (`WM_APP + 8`) with a sequence number and the key's event time; the UI acknowledges the sequence number with `hook::ack_hook_command()`, which arms the hook's hung-UI fallback from the first post, and drops a command older than `hook::STALE_COMMAND_MS` (500 ms) instead of replaying it (a stale Commit becomes a Cancel).
+`WM_WHISK_COMMAND` now carries only mouse, demo and test commands, which are never acknowledged.
+During a session the UI watches the foreground window: if another window forces itself to the front, the session is cancelled. On every foreground change it also decides whether to stand down (remote desktop, virtual machine or full-screen Direct3D window in front, `whisk_core::standdown`), in which case the hook passes Alt+Tab through.
 Pause from the tray stops the hook thread (Alt+Tab goes to Windows); Resume starts it again.
 A config change is applied to the hook thread, the switcher and the window without a restart.
 Every session transition is logged (`session Hidden -> Visible on Open from Keyboard`).

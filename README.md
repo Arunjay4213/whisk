@@ -13,8 +13,13 @@ It works on the author's laptop and passes its own end-to-end suite, but it has 
 - Alt+Tab opens the switcher, Shift reverses, releasing Alt switches.
 - A quick Alt+Tab tap flips between the two most recent windows.
 - Tab, arrow keys, Home and End move the selection; Enter switches; Esc cancels.
-- Typing filters the list by window title and app name.
-- Delete or Q closes the selected window; the backtick key jumps to the next window of the same app.
+- Ctrl+Alt+Tab opens a sticky switcher that stays open after you let go of the keys: type to filter with no key held, move with Tab, Shift+Tab or the arrows, press Enter or click a row to switch, Esc or a click outside to close.
+- Page Up and Page Down move a page at a time.
+- Typing filters the list by window title and app name (with Alt held, or freely in the sticky switcher).
+- While the switcher is open it owns the keyboard: keys it does not use (Alt+F4, F-keys) never reach the window underneath, except Print Screen, volume and media keys and Win shortcuts.
+- Over a remote desktop, virtual machine or full-screen game window, Alt+Tab is left to that window.
+- Delete or Q closes the selected window (in the sticky switcher Q is a letter and Delete closes); the backtick key jumps to the next window of the same app.
+- Switching to an app that shows a dialog (Save As, a message box) puts you in the dialog.
 - Mouse: hover selects, click switches, the wheel scrolls, middle click closes.
 - A tray icon offers Pause, Open config, Reload config, Start with Windows and Exit.
 
@@ -22,7 +27,7 @@ It works on the author's laptop and passes its own end-to-end suite, but it has 
 
 - The window list is kept current in the background, so opening the switcher does no searching.
 - The live preview is drawn by the Windows compositor (the DWM thumbnail API); Whisk never captures or stores window images.
-- The keyboard hook does no allocation, locking or I/O; if the rest of the program stops responding, Alt+Tab is handed back to Windows.
+- The keyboard hook does no allocation, locking or I/O; if the rest of the program stops responding, Alt+Tab is handed back to Windows, and keys pressed during the hang are never replayed later.
 
 ## Measurements
 
@@ -32,10 +37,10 @@ Measured on a Snapdragon X Elite laptop (Windows 11 build 26300, one 2560x1440 d
 |---|---|
 | Alt+Tab keypress to switcher on screen (p95, 200 runs) | 20 ms |
 | Selection change to screen (p95) | 8.4 ms |
-| Memory when idle (private bytes) | 8 to 13 MB |
+| Memory when idle right after start (private bytes, 6 windows open) | 8.9 MB |
 | CPU when idle (60 s) | 0 |
 | Handle growth over 500 open/close cycles | 0 |
-| Executable size | 799 KB |
+| Executable size | 815 KB |
 
 ## Building
 

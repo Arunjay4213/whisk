@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Whisk for Windows ARM64 on devbox.
+# Build Whisk for Windows ARM64 on the Linux build host.
 # Usage: tools/build.sh [release|dev]   (default release; run from any worktree)
 # Output: target/aarch64-pc-windows-msvc/<profile>/whisk.exe (+ whisk-testwin.exe)
 set -euo pipefail
@@ -10,6 +10,8 @@ if command -v sccache >/dev/null; then
   export RUSTC_WRAPPER=sccache
   export SCCACHE_DIR="${SCCACHE_DIR:-$HOME/.cache/sccache-whisk}"
 fi
+# Import libraries of the Windows SDK and CRT unpacked by xwin (see docs/ARCHITECTURE.md).
+. tools/xwin-env.sh
 if [ "$profile" = release ]; then
   cargo build --release --target aarch64-pc-windows-msvc -p whisk -p whisk-testwin
   dir=target/aarch64-pc-windows-msvc/release
