@@ -61,7 +61,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{FOLDERID_AppsFolder, IShellItem, KF_FLAG_DONT_VERIFY, SHCreateItemInKnownFolder, SIGDN_NORMALDISPLAY};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_DESTROY, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GW_OWNER,
+    EVENT_OBJECT_DESTROY, EVENT_SYSTEM_FOREGROUND, EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GW_OWNER,
     GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
     GetWindowLongPtrW, GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindow, IsWindowVisible,
     WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -252,15 +252,9 @@ impl WindowCache {
                 }
             }
             EVENT_SYSTEM_FOREGROUND => self.on_foreground(hwnd),
-            // Windows sends a minimised window to the bottom of the z-order, and
-            // its own Alt+Tab lists it last; follow that.
-            EVENT_SYSTEM_MINIMIZESTART => {
-                self.apply(hwnd, classify(hwnd, self.exclude, self.own_pid));
-                if let Some(i) = self.position(hwnd) {
-                    let e = self.entries.remove(i);
-                    self.entries.push(e);
-                }
-            }
+            // Minimising does not move a window: the order is purely the order
+            // in which windows were last used (Windows' own Alt+Tab would send a
+            // minimised window to the end; Whisk does not).
             _ => self.apply(hwnd, classify(hwnd, self.exclude, self.own_pid)),
         }
         self.rebuild_listed()
