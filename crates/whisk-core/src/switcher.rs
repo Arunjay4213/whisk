@@ -67,7 +67,8 @@
 //! * **Launch rows**: while the query is not empty and `launch_apps` is on,
 //!   installed apps (from [`Switcher::set_apps`], snapshotted at Open) whose
 //!   name matches and that have no open window are listed after every
-//!   matching window ([`search::rank_apps`], [`apps::is_running`]). An empty
+//!   matching window ([`search::rank_apps`], [`apps::is_running`]), at most
+//!   [`apps::MAX_LAUNCH_ROWS`] of them, best score first. An empty
 //!   query lists windows only. Commit or Click on a launch row emits Hide,
 //!   SetPreview(None) and `Launch(parsing name)`; an app row has no window, so
 //!   its preview is `SetPreview(None)`, and CloseSelected and SameAppNext do
@@ -532,6 +533,7 @@ impl Switcher {
         let apps = &self.session_apps;
         self.app_matches = search::rank_apps(&self.query, apps);
         self.app_matches.retain(|m| !apps::is_running(&apps[m.index], windows));
+        self.app_matches.truncate(apps::MAX_LAUNCH_ROWS);
     }
 
     fn position_of(&self, id: WindowId) -> Option<usize> {
@@ -1100,5 +1102,24 @@ mod tests {
         assert_eq!(s.selected_id(), None);
         // Next wraps from the last (app) row to the first window.
         assert_eq!(s.handle(Command::Next, &ws), vec![SetPreview(s.view().rows[0].window_id()), Redraw]);
+    }
+
+    #[test]
+    fn at_most_six_launch_rows_best_first() {
+        let many: Vec<AppEntry> = (0..10)
+            .map(|i| AppEntry { name: format!("Zeta tool {i}"), parsing_name: format!("zeta{i}"), exe_path: None })
+            .chain(std::iter::once(AppEntry { name: "Zeta".into(), parsing_name: "zeta".into(), exe_path: None }))
+            .collect();
+        let mut s = sw(0);
+        s.set_apps(Arc::from(many));
+        let ws = list();
+        s.handle(Command::OpenSticky { reverse: false }, &ws);
+        for c in "zeta".chars() {
+            s.handle(Command::Char(c), &ws);
+        }
+        let v = s.view();
+        assert_eq!(v.rows.len(), apps::MAX_LAUNCH_ROWS);
+        // The exact name scores best and comes first.
+        assert_eq!(v.rows[0].app_name, "Zeta");
     }
 }

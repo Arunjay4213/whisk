@@ -16,7 +16,7 @@ It works on the author's laptop and passes its own end-to-end suite, but it has 
 - Ctrl+Alt+Tab opens a sticky switcher that stays open after you let go of the keys: type to filter with no key held, move with Tab, Shift+Tab or the arrows, press Enter or click a row to switch, Esc or a click outside to close.
 - Page Up and Page Down move a page at a time.
 - Typing filters the list by window title and app name (with Alt held, or freely in the sticky switcher).
-- While you type, installed apps that are not running are listed after the matching windows, marked "Open" at the right edge; Enter or a click starts the app (`launch_apps = false` turns this off).
+- While you type, up to 6 installed apps that are not running and whose name matches closely (a part of the name, or the first letters of its words) are listed after the matching windows, marked "Open" at the right edge; Enter or a click starts the app (`launch_apps = false` turns this off).
 - While the switcher is open it owns the keyboard: keys it does not use (Alt+F4, F-keys) never reach the window underneath, except Print Screen, volume and media keys and Win shortcuts.
 - Over a remote desktop, virtual machine or full-screen game window, Alt+Tab is left to that window.
 - Delete or Q closes the selected window (in the sticky switcher Q is a letter and Delete closes); the backtick key jumps to the next window of the same app.

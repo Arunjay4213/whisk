@@ -80,7 +80,8 @@ State is explicit everywhere: named enum states and named transitions, never com
 - `view`: `ViewModel { rows, selected: Option<usize>, query, scroll, total, window_rows }`; `Row { kind, title, app_name, app_key, title_matches, app_matches }` (byte ranges), where `kind` is `RowKind::Window { id, minimized }` or `RowKind::App { parsing_name }` (a launch row: title empty, `app_key` = `shell:AppsFolder\<parsing name>`, also its icon key).
   Rows are every matching window first, then (only while the query is not empty and `launch_apps` is on) matching installed apps that have no open window.
 - `search`: `rank(query, &[WindowInfo]) -> Vec<Match>`; case-insensitive, substring above fuzzy, word starts above mid-word, stable on ties.
-  Addition: `rank_apps(query, &[AppEntry]) -> Vec<Match>` scores app names with the same tiers; an empty query returns nothing.
+  Addition: `rank_apps(query, &[AppEntry]) -> Vec<Match>` scores app names with the same tiers but is stricter: every token must be a substring of the name or a fuzzy match whose every hit is on a word start ("vsc" finds Visual Studio Code, "pai" does not find Performance Monitor); an empty query returns nothing.
+  The switcher shows at most `apps::MAX_LAUNCH_ROWS` (6) launch rows, the best scoring ones.
 - `apps`: `AppEntry { name, parsing_name, exe_path }`; `is_running(app, windows)` (parsing name equals a window's app key, an AUMID, or the shortcut's exe path equals it, case-insensitive); `is_launchable` drops uninstallers, documents, links and non-program paths.
   The index is `AppIndex::{Empty, Scanning { serving, then: AfterScan::{Done, Rescan} }, Ready { apps, scanned_at_ms }}` with the named steps `begin_scan` and `scan_finished`; a search during a rescan uses the previous list.
   It stores names, parsing names and exe paths only (185 apps on the target laptop); icons for launch rows are requested lazily for the rows on screen and share the icon cache's 64-entry LRU bound.

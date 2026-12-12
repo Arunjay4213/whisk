@@ -30,6 +30,9 @@ use crate::model::WindowInfo;
 /// also what the shell launches.
 pub const APPS_FOLDER_PREFIX: &str = "shell:AppsFolder\\";
 
+/// Most launch rows listed for one query (the best scoring ones).
+pub const MAX_LAUNCH_ROWS: usize = 6;
+
 /// One installed app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppEntry {
@@ -227,6 +230,9 @@ mod tests {
         assert!(!is_launchable("  ", "x"));
         assert!(!is_launchable("notes", "C:\\Users\\me\\Downloads\\notes.zip"));
         assert!(is_launchable("Tool", "C:\\Tools\\tool.exe"));
+        // A pinned folder (its parsing name is the folder path) is not an app.
+        assert!(!is_launchable("oeis_alphabet_transformations (2)", "C:\\Users\\me\\Downloads\\oeis_alphabet_transformations"));
+        assert!(!is_launchable("Projects", "D:\\Projects"));
     }
 
     #[test]

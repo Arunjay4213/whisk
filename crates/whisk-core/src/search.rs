@@ -24,8 +24,11 @@
 //!   original text, including for non-ASCII titles.
 //!
 //! [`rank_apps`] (an addition; `rank` is unchanged) applies the same scoring to
-//! installed apps by name only. An empty query lists no apps: launch rows only
-//! appear while the user types.
+//! installed apps by name only, but stricter: every token must be a substring
+//! of the name (prefix, word start or mid-word) or a fuzzy match whose every
+//! hit is on a word start (`"vsc"` in `"Visual Studio Code"`). Scattered fuzzy
+//! matches (`"pai"` in `"Performance Monitor"`) are not offered as launch rows.
+//! An empty query lists no apps: launch rows only appear while the user types.
 
 use std::ops::Range;
 
@@ -69,7 +72,7 @@ pub fn rank(query: &str, windows: &[WindowInfo]) -> Vec<Match> {
 /// Filters and ranks installed apps by `query`, matching the name only.
 ///
 /// An empty (or all-whitespace) query returns nothing. Every token must match
-/// the name. The result's `app_ranges` are byte ranges in `name`;
+/// the name as a substring or as a word-start-only fuzzy match (see module docs). The result's `app_ranges` are byte ranges in `name`;
 /// `title_ranges` is always empty. Stable: equal scores keep input order.
 pub fn rank_apps(query: &str, apps: &[AppEntry]) -> Vec<Match> {
     if query.trim().is_empty() {
@@ -84,7 +87,7 @@ pub fn rank_apps(query: &str, apps: &[AppEntry]) -> Vec<Match> {
             let mut score: u32 = 0;
             let mut ranges = Vec::new();
             for t in &tokens {
-                let hit = name.best(t)?;
+                let hit = name.strict(t)?;
                 score = score.saturating_add(hit.score);
                 ranges.extend(hit.ranges);
             }
@@ -193,6 +196,29 @@ impl Field {
             return Some(TokenHit { score: 0, ranges: Vec::new() });
         }
         self.substring(q).or_else(|| self.fuzzy(q))
+    }
+
+    /// Launch-row matching: a substring, or a subsequence that hits word starts only.
+    fn strict(&self, q: &[char]) -> Option<TokenHit> {
+        if q.is_empty() {
+            return Some(TokenHit { score: 0, ranges: Vec::new() });
+        }
+        self.substring(q).or_else(|| self.word_starts(q))
+    }
+
+    /// Every query char on a word start, in order (greedy is exact for this).
+    fn word_starts(&self, q: &[char]) -> Option<TokenHit> {
+        let mut pos = 0;
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        let mut first = None;
+        for &qc in q {
+            let at = (pos..self.chars.len()).find(|&i| self.word_start[i] && self.chars[i] == qc)?;
+            first.get_or_insert(at);
+            ranges.push(self.range(at, at + 1));
+            pos = at + 1;
+        }
+        let score = (300 + 60 * q.len() as i64 - (first.unwrap_or(0) as i64).min(50)).clamp(1, 900) as u32;
+        Some(TokenHit { score, ranges: merge(ranges) })
     }
 
     fn substring(&self, q: &[char]) -> Option<TokenHit> {
@@ -401,12 +427,22 @@ mod tests {
         assert_eq!(r[0].index, 1);
         assert_eq!(r[0].app_ranges, vec![10..13]);
         assert!(r[0].title_ranges.is_empty());
-        // Prefix above word start above fuzzy.
-        let apps = [app("Xx tea m"), app("Microsoft Teams"), app("Team Viewer")];
+        // Prefix above word start above word-start fuzzy.
+        let apps = [app("Xx t e a m"), app("Microsoft Teams"), app("Team Viewer")];
         let order: Vec<usize> = rank_apps("team", &apps).iter().map(|m| m.index).collect();
         assert_eq!(order, vec![2, 1, 0]);
         // Every token must match the name.
         assert_eq!(rank_apps("char map", &[app("Character Map")]).len(), 1);
+        // Launch rows take no scattered fuzzy matches; word-start fuzzy is fine.
+        let apps = [app("Paint"), app("Performance Monitor"), app("oeis_alphabet_transformations"), app("Visual Studio Code")];
+        let names = |q: &str| rank_apps(q, &apps).iter().map(|m| apps[m.index].name.clone()).collect::<Vec<_>>();
+        assert_eq!(names("pai"), vec!["Paint"]);
+        assert_eq!(names("vsc"), vec!["Visual Studio Code"]);
+        assert_eq!(rank_apps("vsc", &apps)[0].app_ranges, vec![0..1, 7..8, 14..15]);
+        assert!(names("pfm").is_empty());
+        // The window search keeps scattered fuzzy matches.
+        let ws = [w(1, "Performance Monitor", "mmc")];
+        assert_eq!(rank("pai", &ws).len(), 1);
         assert!(rank_apps("char zzz", &[app("Character Map")]).is_empty());
     }
 
