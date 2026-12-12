@@ -25,7 +25,7 @@ pub struct WindowInfo {
     pub app_key: String,
     /// Owning process id.
     pub pid: u32,
-    /// Window is minimised (iconic). The preview then shows the last DWM frame
-    /// or an icon placeholder, decided by the UI owner.
+    /// Window is minimised (iconic). Reported for tools and tests only: the UI
+    /// draws and previews a minimised window exactly like any other.
     pub minimized: bool,
 }

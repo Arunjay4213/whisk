@@ -101,7 +101,7 @@ pub struct Palette {
     pub text_shadow: Color,
     /// Hairlines: separators and frames.
     pub stroke: Color,
-    /// Cards (minimised placeholder, icon badge).
+    /// Cards (the no-preview placeholder).
     pub card: Color,
     /// DWM border colour of the preview host window (a COLORREF, 0x00BBGGRR).
     pub preview_border: u32,

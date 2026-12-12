@@ -221,7 +221,7 @@ pub struct PreviewPlacement {
 /// (the same gap for every aspect ratio), and caption plus thumbnail are
 /// centred in the column as one block, so spare space is split equally above
 /// and below instead of opening a gap under the caption. Without a source the
-/// card fills the whole column (the minimised / unavailable placeholder).
+/// card fills the whole column (the no-preview placeholder).
 pub fn place_preview(area: Rect, scale: f32, src: Option<(i32, i32)>) -> PreviewPlacement {
     let scale = if scale.is_finite() { scale.clamp(0.5, 8.0) } else { 1.0 };
     let cap = (dip::CAPTION_H * scale).round() as i32;

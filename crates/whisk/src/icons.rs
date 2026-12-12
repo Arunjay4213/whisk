@@ -2,7 +2,7 @@
 //!
 //! Each app gets two square icons rendered at exact physical sizes: `Small`
 //! for list rows (32 logical px, 40 px at 125 %) and `Large` (48 logical px,
-//! 60 px at 125 %) for the preview pane placeholder of minimised or empty windows.
+//! 60 px at 125 %) for the preview pane placeholder of windows with no live preview.
 //!
 //! Sources, best first (see [`extract`]):
 //! 1. Packaged apps (Store, MSIX, UWP hosted in ApplicationFrameHost): the

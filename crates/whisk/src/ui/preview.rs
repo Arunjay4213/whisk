@@ -59,8 +59,6 @@ pub enum Preview {
     Empty,
     /// A DWM thumbnail of `target`.
     Live(Live),
-    /// The target is minimised: the renderer draws the icon-and-title card.
-    Minimized(WindowId),
     /// The thumbnail could not be registered (window vanished or protected).
     Unavailable(WindowId),
 }
@@ -74,7 +72,7 @@ impl Preview {
         match self {
             Preview::Empty => None,
             Preview::Live(l) => Some(l.target),
-            Preview::Minimized(t) | Preview::Unavailable(t) => Some(*t),
+            Preview::Unavailable(t) => Some(*t),
         }
     }
 
@@ -86,23 +84,30 @@ impl Preview {
             return;
         };
         let src = hwnd(t);
-        // SAFETY: IsIconic/IsWindow accept any HWND value, including stale ones.
-        let (minimized, alive) = unsafe { (IsIconic(src).as_bool(), IsWindow(Some(src)).as_bool()) };
         if let Preview::Live(l) = self
             && l.target == t
-            && !minimized
         {
             return;
         }
+        // SAFETY: IsWindow accepts any HWND value, including stale ones.
+        let alive = unsafe { IsWindow(Some(src)) }.as_bool();
         *self = Preview::Empty; // drops (unregisters) any previous thumbnail first
         *self = if !alive {
             Preview::Unavailable(t)
-        } else if minimized {
-            Preview::Minimized(t)
         } else {
+            // Minimised windows get a thumbnail like any other: DWM keeps showing
+            // the frame the window had before it was minimised.
             // SAFETY: both HWNDs are plain values; DWM validates them and fails cleanly.
             match unsafe { DwmRegisterThumbnail(dest, src) } {
-                Ok(thumb) => Preview::Live(Live { thumb, target: t, crop: visible_crop(src, thumb) }),
+                Ok(thumb) => {
+                    let live = Live { thumb, target: t, crop: visible_crop(src, thumb) };
+                    // DWM has no picture of the window (for example it never drew one).
+                    if live.crop.right - live.crop.left > 0 && live.crop.bottom - live.crop.top > 0 {
+                        Preview::Live(live)
+                    } else {
+                        Preview::Unavailable(t) // dropping `live` unregisters it
+                    }
+                }
                 Err(_) => Preview::Unavailable(t),
             }
         };
@@ -142,7 +147,6 @@ impl Preview {
                 Some(r) if r.w > 0 && r.h > 0 => PreviewContent::Live(r),
                 _ => PreviewContent::Unavailable,
             },
-            Preview::Minimized(_) => PreviewContent::Minimized,
             Preview::Unavailable(_) => PreviewContent::Unavailable,
         }
     }
@@ -289,7 +293,11 @@ fn visible_crop(src: HWND, thumb: isize) -> RECT {
     // SAFETY: thumb is a live registration.
     let size = unsafe { DwmQueryThumbnailSourceSize(thumb) }.unwrap_or_default();
     let full = RECT { left: 0, top: 0, right: size.cx, bottom: size.cy };
-    if !ok || fb.right <= fb.left || fb.bottom <= fb.top {
+    // A minimised window's rectangle is the small parked one, not the frame DWM
+    // still holds, so the border arithmetic below does not apply to it.
+    // SAFETY: IsIconic accepts any HWND value.
+    let minimized = unsafe { IsIconic(src) }.as_bool();
+    if !ok || minimized || fb.right <= fb.left || fb.bottom <= fb.top {
         return full;
     }
     let crop = RECT {

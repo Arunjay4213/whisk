@@ -73,8 +73,6 @@ pub mod m {
     pub const APP: f32 = 12.0;
     pub const TITLE_BOX: f32 = 20.0;
     pub const APP_BOX: f32 = 16.0;
-    pub const BADGE: f32 = 13.0;
-    pub const MINIMIZED_ICON_OPACITY: f32 = 0.45;
     pub const CAPTION_ICON: f32 = 20.0;
     pub const CARD_ICON: f32 = 48.0;
     pub const CARD_TITLE: f32 = 18.0;
@@ -96,7 +94,6 @@ const FONT_DISPLAY: PCWSTR = w!("Segoe UI Variable Display");
 const FONT_SMALL: PCWSTR = w!("Segoe UI Variable Small");
 const FONT_ICONS: PCWSTR = w!("Segoe Fluent Icons");
 const GLYPH_SEARCH: &str = "\u{E721}";
-const GLYPH_MINIMIZED: &str = "\u{E921}";
 const GLYPH_WINDOWS: &str = "\u{E737}";
 const SEPARATOR: &str = " \u{00B7} ";
 const KEY_HINTS: &str = "Tab next \u{00B7} Shift+Tab back \u{00B7} Del close \u{00B7} Type to filter";
@@ -165,8 +162,6 @@ pub enum PreviewContent {
     Nothing,
     /// A live DWM thumbnail sits on top of this rectangle: draw its card and shadow.
     Live(Rect),
-    /// The window is minimised: draw the icon-and-title card.
-    Minimized,
     /// No live content could be registered (protected or vanished window).
     Unavailable,
 }
@@ -194,7 +189,6 @@ struct Formats {
     search: IDWriteTextFormat,
     count: IDWriteTextFormat,
     glyph: IDWriteTextFormat,
-    badge: IDWriteTextFormat,
     caption: IDWriteTextFormat,
     caption_app: IDWriteTextFormat,
     card_title: IDWriteTextFormat,
@@ -370,7 +364,6 @@ impl Renderer {
             search: self.format(FONT_TEXT, reg, 14.0 * t, lead, false)?,
             count: self.format(FONT_SMALL, reg, 12.0 * t, trail, false)?,
             glyph: self.format(FONT_ICONS, reg, 14.0 * s, center, false)?,
-            badge: self.format(FONT_ICONS, reg, 8.0 * s, center, false)?,
             caption: self.format(FONT_TEXT, semi, 14.0 * t, lead, false)?,
             caption_app: self.format(FONT_SMALL, reg, 12.0 * t, trail, false)?,
             card_title: self.format(FONT_DISPLAY, semi, m::CARD_TITLE * t, center, true)?,
@@ -631,19 +624,6 @@ impl Renderer {
         Ok(())
     }
 
-    /// Small round badge with the minimise glyph on an icon's bottom-right corner.
-    fn draw_min_badge<I: IconLookup + ?Sized>(&self, sc: &Scene<'_, I>, icon: D2D_RECT_F) {
-        let (s, p) = (sc.scale, sc.palette);
-        let d = (m::BADGE * s).round();
-        let b = rect_f(icon.right - d * 0.70, icon.bottom - d * 0.70, d, d);
-        let solid = if p.dark { super::backdrop::rgba(0x3a, 0x3a, 0x40, 1.0) } else { super::backdrop::rgba(0xfb, 0xfb, 0xfd, 1.0) };
-        self.fill_round(b, d / 2.0, solid);
-        self.stroke_round(inset(b, 0.5, 0.5), d / 2.0 - 0.5, p.stroke, 1.0);
-        let f = &self.formats.as_ref().expect("formats").badge;
-        // The minimise glyph is a dash at the glyph's baseline area; nudge it up to centre.
-        self.text(sc, GLYPH_MINIMIZED, f, rect_f(b.left, b.top - 0.5 * s, d, d), p.text1);
-    }
-
     fn icon_bitmap<I: IconLookup + ?Sized>(&mut self, icons: &I, app_key: &str) -> windows::core::Result<Option<ID2D1Bitmap>> {
         let Some(icon) = icons.icon(app_key) else { return Ok(None) };
         let id = icon.pixels.as_ptr() as usize;
@@ -774,44 +754,26 @@ impl Renderer {
         }
         let icon_size = (m::ICON * s).round();
         let icon = rect_f((x + m::ICON_X * s).round(), (y + (h - icon_size) / 2.0).round(), icon_size, icon_size);
-        let opacity = if row.minimized { m::MINIMIZED_ICON_OPACITY } else { 1.0 };
-        self.draw_icon(sc, &row.app_key, icon, opacity)?;
-        if row.minimized {
-            self.draw_min_badge(sc, icon);
-        }
+        // Minimised windows are drawn exactly like any other window.
+        self.draw_icon(sc, &row.app_key, icon, 1.0)?;
 
         let text_x = x + m::TEXT_X * s;
         let text_w = (x + w - m::TEXT_RIGHT * s - text_x).max(0.0);
-        let title_c = if row.minimized && !selected { p.text2 } else { p.text1 };
+        let title_c = p.text1;
         let f = self.formats.as_ref().expect("formats");
         let (title_fmt, app_fmt) = (f.title.clone(), f.app.clone());
         match row_text(&row.title, &row.app_name) {
-            RowText::AppOnly if !row.minimized => {
+            RowText::AppOnly => {
                 // One line, vertically centred; it carries the app-name matches.
                 let r1 = rect_f(text_x, y + (h - m::TITLE_BOX * s) / 2.0, text_w, m::TITLE_BOX * s);
                 self.text_highlighted(sc, &row.app_name, &row.app_matches, &title_fmt, r1, title_c, p.match_text)?;
             }
-            text => {
+            RowText::TwoLines { title } => {
                 let block = (m::TITLE_BOX + m::APP_BOX) * s;
                 let top = y + (h - block) / 2.0;
-                let (line1, ranges1): (&str, &[std::ops::Range<usize>]) = match text {
-                    RowText::TwoLines { title } => (title, &row.title_matches),
-                    RowText::AppOnly => (&row.app_name, &row.app_matches),
-                };
-                self.text_highlighted(sc, line1, ranges1, &title_fmt, rect_f(text_x, top, text_w, m::TITLE_BOX * s), title_c, p.match_text)?;
+                self.text_highlighted(sc, title, &row.title_matches, &title_fmt, rect_f(text_x, top, text_w, m::TITLE_BOX * s), title_c, p.match_text)?;
                 let line2 = rect_f(text_x, top + m::TITLE_BOX * s, text_w, m::APP_BOX * s);
-                let app_shown = matches!(text, RowText::TwoLines { .. });
-                let mut used = 0.0;
-                if app_shown {
-                    used = self.text_highlighted(sc, &row.app_name, &row.app_matches, &app_fmt, line2, p.text2, p.match_text)?;
-                }
-                if row.minimized {
-                    let note = if app_shown { format!("{SEPARATOR}Minimized") } else { "Minimized".to_owned() };
-                    let nx = line2.left + used;
-                    if nx < line2.right {
-                        self.text(sc, &note, &app_fmt, rect_f(nx, line2.top, line2.right - nx, line2.bottom - line2.top), p.text3);
-                    }
-                }
+                self.text_highlighted(sc, &row.app_name, &row.app_matches, &app_fmt, line2, p.text2, p.match_text)?;
             }
         }
         Ok(())
@@ -822,7 +784,7 @@ impl Renderer {
         let card = rf(l.card);
         let radius = m::SURFACE_R * s;
         if !matches!(sc.preview, PreviewContent::Live(_)) || l.preview.is_none() {
-            // Placeholder card (minimised, unavailable, nothing selected): the
+            // Placeholder card (no live preview, nothing selected): the
             // full column, so the right side keeps its structure.
             let card = rf(l.preview_area);
             self.fill_round(card, radius, p.surface);
@@ -839,10 +801,7 @@ impl Renderer {
             let (card_title, card_note) = (f.card_title.clone(), f.card_note.clone());
             let title = if sel.title.is_empty() { &sel.app_name } else { &sel.title };
             self.text(sc, title, &card_title, rect_f(mid_x - tw / 2.0, top + icon + 12.0 * s, tw, 52.0 * s), p.text1);
-            let note = match sc.preview {
-                PreviewContent::Minimized => format!("{}{SEPARATOR}Minimized", sel.app_name),
-                _ => format!("{}{SEPARATOR}No live preview", sel.app_name),
-            };
+            let note = format!("{}{SEPARATOR}No live preview", sel.app_name);
             self.text(sc, &note, &card_note, rect_f(mid_x - tw / 2.0, top + icon + 64.0 * s, tw, 20.0 * s), p.text2);
             return Ok(());
         }
