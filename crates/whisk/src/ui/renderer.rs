@@ -96,6 +96,8 @@ const FONT_ICONS: PCWSTR = w!("Segoe Fluent Icons");
 const GLYPH_SEARCH: &str = "\u{E721}";
 const GLYPH_WINDOWS: &str = "\u{E737}";
 const SEPARATOR: &str = " \u{00B7} ";
+/// Right-edge hint on a launch row (an installed app with no open window).
+const LAUNCH_HINT: &str = "Open";
 const KEY_HINTS: &str = "Tab next \u{00B7} Shift+Tab back \u{00B7} Del close \u{00B7} Type to filter";
 
 /// A small top-down 32-bit DIB section selected into a memory DC: the scratch
@@ -674,7 +676,8 @@ impl Renderer {
         let glyph = rect_f(x + m::ICON_X * s, mid - 10.0 * s, m::ICON * s, 20.0 * s);
         self.text(sc, GLYPH_SEARCH, &glyph_f, glyph, if typing { p.accent } else { p.text2 });
         let count_text = if typing {
-            format!("{} of {}", sc.view.rows.len(), sc.view.total)
+            // Windows only: launch rows are not windows.
+            format!("{} of {}", sc.view.window_rows, sc.view.total)
         } else if sc.view.total == 1 {
             "1 window".to_owned()
         } else {
@@ -758,10 +761,18 @@ impl Renderer {
         self.draw_icon(sc, &row.app_key, icon, 1.0)?;
 
         let text_x = x + m::TEXT_X * s;
-        let text_w = (x + w - m::TEXT_RIGHT * s - text_x).max(0.0);
+        let mut text_w = (x + w - m::TEXT_RIGHT * s - text_x).max(0.0);
         let title_c = p.text1;
         let f = self.formats.as_ref().expect("formats");
-        let (title_fmt, app_fmt) = (f.title.clone(), f.app.clone());
+        let (title_fmt, app_fmt, hint_fmt) = (f.title.clone(), f.app.clone(), f.count.clone());
+        if row.is_app() {
+            // A launch row: a quiet "Open" at the right edge says the app is not
+            // running; no dimming and no badge.
+            let hint_w = self.text_width(LAUNCH_HINT, &hint_fmt) + 2.0 * s;
+            let right = x + w - m::TEXT_RIGHT * s;
+            self.text(sc, LAUNCH_HINT, &hint_fmt, rect_f(right - hint_w, y + (h - m::TITLE_BOX * s) / 2.0, hint_w, m::TITLE_BOX * s), p.text2);
+            text_w = (text_w - hint_w - 8.0 * s).max(0.0);
+        }
         match row_text(&row.title, &row.app_name) {
             RowText::AppOnly => {
                 // One line, vertically centred; it carries the app-name matches.
@@ -793,6 +804,18 @@ impl Renderer {
             let icon = (m::CARD_ICON * s).round();
             let mid_x = (card.left + card.right) / 2.0;
             let mid_y = (card.top + card.bottom) / 2.0;
+            if sel.is_app() {
+                // A launch row has no window: the app's icon, large, and its name.
+                let big = icon; // drawn at the cached size, so it stays sharp
+                let title_h = 28.0 * s;
+                let top = mid_y - (big + 16.0 * s + title_h) / 2.0;
+                let ir = rect_f((mid_x - big / 2.0).round(), top.round(), big, big);
+                self.draw_icon(sc, &sel.app_key, ir, 1.0)?;
+                let tw = ((card.right - card.left) * 0.8).min(560.0 * s);
+                let card_title = self.formats.as_ref().expect("formats").card_title.clone();
+                self.text(sc, &sel.app_name, &card_title, rect_f(mid_x - tw / 2.0, top + big + 16.0 * s, tw, title_h), p.text1);
+                return Ok(());
+            }
             let top = mid_y - (icon + 12.0 * s + 52.0 * s + 20.0 * s) / 2.0;
             let ir = rect_f((mid_x - icon / 2.0).round(), top.round(), icon, icon);
             self.draw_icon(sc, &sel.app_key, ir, 1.0)?;

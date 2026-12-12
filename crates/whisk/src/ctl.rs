@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use whisk_core::switcher::Phase;
-use whisk_core::view::ViewModel;
+use whisk_core::view::{RowKind, ViewModel};
 use whisk_core::{Command, WindowId};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
@@ -234,6 +234,9 @@ pub struct StateSnapshot<'a> {
     /// A JSON value with keyboard-hook statistics from `hook.rs`
     /// (installed, events, swallowed, ...), or `"null"` if not available.
     pub hook_json: &'a str,
+    /// Installed-app index state (`Empty`, `Scanning`, `Ready`) and its size.
+    pub apps_state: &'a str,
+    pub apps_count: usize,
 }
 
 /// Process counters for the current process.
@@ -273,13 +276,15 @@ pub fn state_json(s: &StateSnapshot) -> String {
         if i > 0 {
             rows.push(',');
         }
+        let (id, kind, minimized, parsing) = match &r.kind {
+            RowKind::Window { id, minimized } => (id.0.to_string(), "window", *minimized, "null".to_owned()),
+            RowKind::App { parsing_name } => ("null".to_owned(), "app", false, json_str(parsing_name)),
+        };
         rows.push_str(&format!(
-            "{{\"id\":{},\"title\":{},\"app\":{},\"app_key\":{},\"minimized\":{}}}",
-            r.id.0,
+            "{{\"id\":{id},\"kind\":\"{kind}\",\"title\":{},\"app\":{},\"app_key\":{},\"minimized\":{minimized},\"parsing_name\":{parsing}}}",
             json_str(&r.title),
             json_str(&r.app_name),
             json_str(&r.app_key),
-            r.minimized
         ));
     }
     let c = process_counters();
@@ -287,7 +292,7 @@ pub fn state_json(s: &StateSnapshot) -> String {
     let pid = unsafe { GetCurrentProcessId() };
     format!(
         "{{\"ok\":true,\"pid\":{pid},\"phase\":\"{}\",\"selected\":{},\"selected_id\":{},\"query\":{},\"scroll\":{},\
-\"total\":{},\"window_count\":{},\"rows\":[{rows}],\"hook\":{},\
+\"total\":{},\"window_count\":{},\"apps\":{{\"state\":\"{}\",\"count\":{}}},\"rows\":[{rows}],\"hook\":{},\
 \"memory\":{{\"private_bytes\":{},\"working_set\":{},\"peak_working_set\":{}}},\
 \"handles\":{{\"gdi\":{},\"user\":{},\"kernel\":{}}},\"probe\":{}}}",
         phase_name(s.phase),
@@ -297,6 +302,8 @@ pub fn state_json(s: &StateSnapshot) -> String {
         s.view.scroll,
         s.view.total,
         s.window_count,
+        s.apps_state,
+        s.apps_count,
         if s.hook_json.trim().is_empty() { "null" } else { s.hook_json },
         c.private_bytes,
         c.working_set,

@@ -16,6 +16,7 @@ It works on the author's laptop and passes its own end-to-end suite, but it has 
 - Ctrl+Alt+Tab opens a sticky switcher that stays open after you let go of the keys: type to filter with no key held, move with Tab, Shift+Tab or the arrows, press Enter or click a row to switch, Esc or a click outside to close.
 - Page Up and Page Down move a page at a time.
 - Typing filters the list by window title and app name (with Alt held, or freely in the sticky switcher).
+- While you type, installed apps that are not running are listed after the matching windows, marked "Open" at the right edge; Enter or a click starts the app (`launch_apps = false` turns this off).
 - While the switcher is open it owns the keyboard: keys it does not use (Alt+F4, F-keys) never reach the window underneath, except Print Screen, volume and media keys and Win shortcuts.
 - Over a remote desktop, virtual machine or full-screen game window, Alt+Tab is left to that window.
 - Delete or Q closes the selected window (in the sticky switcher Q is a letter and Delete closes); the backtick key jumps to the next window of the same app.
@@ -27,6 +28,7 @@ It works on the author's laptop and passes its own end-to-end suite, but it has 
 
 - The window list is kept current in the background, so opening the switcher does no searching.
 - The live preview is drawn by the Windows compositor (the DWM thumbnail API); Whisk never captures or stores window images.
+- The list of installed apps is read from the shell's Apps folder on a background thread at start and refreshed in the background when it is older than 5 minutes; it holds names only (icons load for the rows on screen).
 - The keyboard hook does no allocation, locking or I/O; if the rest of the program stops responding, Alt+Tab is handed back to Windows, and keys pressed during the hang are never replayed later.
 
 ## Measurements
@@ -37,11 +39,11 @@ Measured on a Snapdragon X Elite laptop (Windows 11 build 26300, one 2560x1440 d
 |---|---|
 | Alt+Tab keypress to switcher on screen (p95) | 29 ms (36 runs, measured while the laptop was busy; the command-to-screen part alone: p95 17.2 ms over 200 runs) |
 | Selection change to screen (p95, 200 runs) | 11.5 ms |
-| Memory when idle right after start (private bytes, 6 windows open) | 8.8 MB |
-| Memory at rest 10 s after the switcher closes (private bytes, 6 to 7 windows) | 12.7 to 13.2 MB |
+| Memory when idle right after start (private bytes, 7 windows open, app index built) | 10.4 MB (9.8 MB before the app index) |
+| Memory at rest 10 s after the switcher closes (private bytes, 6 to 7 windows) | 11.0 MB (10.5 MB before the app index, same conditions) |
 | CPU when idle (60 s) | 0 |
 | Handle growth over 500 open/close cycles | 0 |
-| Executable size | 816 KB |
+| Executable size | 855 KB |
 
 ## Building
 

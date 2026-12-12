@@ -16,14 +16,16 @@
 
 use std::cell::RefCell;
 use std::process::ExitCode;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
+use whisk_core::apps::{AppIndex, ScanRequest};
 use whisk_core::config::Config;
 use whisk_core::switcher::{Effect, Phase, Switcher};
 use whisk_core::Command;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::SystemInformation::{GetTickCount, GetTickCount64};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -39,8 +41,9 @@ use windows::core::{PCWSTR, PWSTR, w};
 use crate::activate::{self, Activation};
 use crate::ctl::{self, CtlRequest, CtlServer};
 use crate::icons::IconCache;
+use crate::apps::ScanResult;
 use crate::msg::{
-    WM_WHISK_COMMAND, WM_WHISK_CTL, WM_WHISK_HOOK_COMMAND, WM_WHISK_HOOK_STATUS, WM_WHISK_ICON_READY, WM_WHISK_SHELL,
+    WM_WHISK_APPS_READY, WM_WHISK_COMMAND, WM_WHISK_CTL, WM_WHISK_HOOK_COMMAND, WM_WHISK_HOOK_STATUS, WM_WHISK_ICON_READY, WM_WHISK_SHELL,
     WM_WHISK_WINEVENT,
 };
 use crate::shell::single_instance::{self, Acquire};
@@ -59,6 +62,13 @@ const TIMER_EXIT: usize = 2;
 /// exists while shown, so idle CPU stays at zero).
 const TIMER_TITLES: usize = 3;
 const TITLES_MS: u32 = 250;
+
+/// Opening the switcher starts a background rescan of the installed apps when
+/// the last scan is older than this.
+const APPS_MAX_AGE_MS: u64 = 5 * 60 * 1000;
+/// Launch rows whose icons are requested after each paint: the rows that can
+/// be on screen from the scroll position (the layout shows at most 40).
+const APP_ICON_ROWS: usize = 40;
 
 /// Default lifetime of `--demo` when no `--exit-after` is given.
 const DEMO_DEFAULT_EXIT_MS: u32 = 5000;
@@ -140,6 +150,10 @@ struct App {
     ctl: Option<CtlServer>,
     lifecycle: Lifecycle,
     guard: ForegroundGuard,
+    /// Installed apps for launch rows (state machine in `whisk_core::apps`).
+    apps: AppIndex,
+    apps_tx: Sender<ScanResult>,
+    apps_rx: Receiver<ScanResult>,
 }
 
 thread_local! {
@@ -179,6 +193,7 @@ impl App {
                     self.redraw();
                 }
             }
+            WM_WHISK_APPS_READY => self.collect_apps(),
             WM_WHISK_CTL => self.drain_ctl(),
             WM_WHISK_HOOK_STATUS => self.on_hook_status(wparam.0 == 1),
             WM_WHISK_SHELL => self.on_shell_event(ShellEvent::from_wparam(wparam)),
@@ -291,6 +306,12 @@ impl App {
         if before != after {
             log(&format!("session {before:?} -> {after:?} on {cmd:?} from {source:?}"));
         }
+        if before == Phase::Hidden && after != Phase::Hidden && self.config.launch_apps
+            && self.apps.needs_refresh(now_ms(), APPS_MAX_AGE_MS)
+        {
+            // After the show: the scan runs on its own thread; this only spawns it.
+            self.begin_app_scan("index older than 5 minutes");
+        }
         if after == Phase::Hidden {
             self.guard = ForegroundGuard::NoSession;
         }
@@ -321,6 +342,7 @@ impl App {
                 self.window.show(&self.switcher.view(), &self.icons);
                 bench::probe::frame_presented();
                 self.sync_icon_size();
+                self.request_app_icons();
                 let mut r = RECT::default();
                 // SAFETY: our own window; `r` is a valid out-parameter.
                 if unsafe { GetWindowRect(self.window.hwnd(), &mut r) }.is_ok() {
@@ -348,6 +370,10 @@ impl App {
                     log(&format!("close {:#x}: window gone or refused", id.0));
                 }
             }
+            Effect::Launch(parsing_name) => {
+                log(&format!("launch requested: {parsing_name}"));
+                crate::apps::launch(&parsing_name);
+            }
             Effect::StartShowTimer { delay_ms } => {
                 // SAFETY: arming a timer on our own router window; a second call
                 // with the same id replaces the first.
@@ -359,6 +385,53 @@ impl App {
     fn redraw(&mut self) {
         self.window.redraw(&self.switcher.view(), &self.icons);
         bench::probe::frame_presented();
+        self.request_app_icons();
+    }
+
+    /// Queues icons for the launch rows that can be on screen (lazily: an app
+    /// icon is only loaded once its row is shown; the icon cache bounds them).
+    fn request_app_icons(&mut self) {
+        let view = self.switcher.view();
+        if view.rows.len() == view.window_rows {
+            return;
+        }
+        for row in view.rows.iter().skip(view.scroll).take(APP_ICON_ROWS).filter(|r| r.is_app()) {
+            self.icons.request(&row.app_key, whisk_core::WindowId(0), 0);
+        }
+    }
+
+    /// Index state transition: Empty/Ready -> Scanning (or queue one rescan).
+    fn begin_app_scan(&mut self, why: &str) {
+        match self.apps.begin_scan() {
+            ScanRequest::Start => {
+                log(&format!("apps: scan started ({why})"));
+                if !crate::apps::spawn_scan(self.router, self.apps_tx.clone()) {
+                    log("apps: the scan thread could not start");
+                    let _ = self.apps.scan_finished(Vec::new(), now_ms());
+                }
+            }
+            ScanRequest::Queued => log(&format!("apps: rescan queued ({why})")),
+        }
+    }
+
+    /// A scan finished: Scanning -> Ready (or Scanning again if one was queued).
+    fn collect_apps(&mut self) {
+        while let Ok(result) = self.apps_rx.try_recv() {
+            let found = result.apps.len();
+            let again = self.apps.scan_finished(result.apps, now_ms());
+            let apps = self.apps.apps();
+            log(&format!(
+                "apps: scan finished in {} ms, {found} items, {} offered, index {}, private bytes {}",
+                result.ms,
+                apps.len(),
+                self.apps.state_name(),
+                ui::private_bytes()
+            ));
+            self.switcher.set_apps(apps);
+            if again == Some(ScanRequest::Start) && !crate::apps::spawn_scan(self.router, self.apps_tx.clone()) {
+                let _ = self.apps.scan_finished(Vec::new(), now_ms());
+            }
+        }
     }
 
     /// The window cache changed: keep icons warm and update an open session.
@@ -375,7 +448,9 @@ impl App {
         for w in self.cache.windows() {
             self.icons.request(&w.app_key, w.id, w.pid);
         }
-        self.icons.retain(&mut self.cache.windows().iter().map(|w| w.app_key.as_str()));
+        // Launch-row icons are kept too (bounded by the cache's LRU cap).
+        let launch_keys: Vec<String> = self.icons.keys().filter(|k| whisk_core::apps::is_app_key(k)).map(str::to_owned).collect();
+        self.icons.retain(&mut self.cache.windows().iter().map(|w| w.app_key.as_str()).chain(launch_keys.iter().map(String::as_str)));
     }
 
     /// After a show on a monitor with a different DPI, reload icons at the new size.
@@ -402,6 +477,8 @@ impl App {
                         selected_id: self.switcher.selected_id(),
                         window_count: self.cache.windows().len(),
                         hook_json: &hook_json,
+                        apps_state: self.apps.state_name(),
+                        apps_count: self.apps.apps().len(),
                     })
                 }
                 CtlRequest::Quit => {
@@ -468,6 +545,9 @@ impl App {
             h.set_config(cfg.key_filter_config());
         }
         self.switcher.set_config(cfg.switcher_config());
+        if cfg.launch_apps && matches!(self.apps, AppIndex::Empty) {
+            self.begin_app_scan("launch_apps turned on");
+        }
         self.window.set_options(UiOptions::from_config(&cfg));
         if cfg.theme != self.config.theme {
             self.window.set_theme(cfg.theme);
@@ -537,6 +617,12 @@ fn foreground_stands_down(fg: HWND) -> bool {
     whisk_core::standdown::stands_down(&path, &class, d3d)
 }
 
+/// Milliseconds since boot (the clock of the app index).
+fn now_ms() -> u64 {
+    // SAFETY: no preconditions.
+    unsafe { GetTickCount64() }
+}
+
 fn start_keyboard(router: HWND, config: &Config) -> Keyboard {
     match hook::spawn(router, config.key_filter_config()) {
         Ok(h) => Keyboard::Hooked(h),
@@ -549,7 +635,7 @@ fn start_keyboard(router: HWND, config: &Config) -> Keyboard {
 
 extern "system" fn router_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_WHISK_COMMAND | WM_WHISK_HOOK_COMMAND | WM_WHISK_WINEVENT | WM_WHISK_ICON_READY | WM_WHISK_CTL
+        WM_WHISK_COMMAND | WM_WHISK_HOOK_COMMAND | WM_WHISK_WINEVENT | WM_WHISK_ICON_READY | WM_WHISK_APPS_READY | WM_WHISK_CTL
         | WM_WHISK_HOOK_STATUS | WM_WHISK_SHELL | WM_TIMER => {
             let handled = APP.with(|a| match a.try_borrow_mut() {
                 Ok(mut guard) => {
@@ -684,6 +770,7 @@ fn start_and_run(cli: &Cli, mode: RunMode) -> windows::core::Result<()> {
         }
     };
     let switcher = Switcher::new(config.switcher_config());
+    let (apps_tx, apps_rx) = channel();
     let mut app = App {
         mode,
         router,
@@ -697,10 +784,16 @@ fn start_and_run(cli: &Cli, mode: RunMode) -> windows::core::Result<()> {
         ctl,
         lifecycle: Lifecycle::Running,
         guard: ForegroundGuard::NoSession,
+        apps: AppIndex::Empty,
+        apps_tx,
+        apps_rx,
     };
     // SAFETY: no preconditions.
     hook::set_stand_down(foreground_stands_down(unsafe { GetForegroundWindow() }));
     app.prewarm_icons();
+    if app.config.launch_apps {
+        app.begin_app_scan("startup");
+    }
     if mode == RunMode::Normal {
         app.keyboard = start_keyboard(router, &app.config);
         if let (Some(s), Keyboard::Failed) = (&app.shell, &app.keyboard) {

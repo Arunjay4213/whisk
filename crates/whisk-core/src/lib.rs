@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod appname;
+pub mod apps;
 pub mod command;
 pub mod config;
 pub mod keyfilter;

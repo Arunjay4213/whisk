@@ -31,6 +31,8 @@ Priorities, in order:
    If the UI thread hangs, posts queue up and the keyboard keeps working.
 2. **UI thread** owns a message-only router window, the switcher window, the `Switcher` state machine, rendering, the DWM thumbnail, activation, the tray icon, and the out-of-context WinEvent hooks that keep the window cache current.
 3. **Worker thread** does icon extraction and anything slow, and posts results back to the UI thread.
+4. **App scan thread** (`whisk-apps`, short-lived, `crates/whisk/src/apps.rs`) enumerates the shell's Apps folder (`FOLDERID_AppsFolder`, `IShellItem` / `IEnumShellItems`) in a COM STA, sends names and parsing names over a channel and posts `WM_WHISK_APPS_READY` (`WM_APP + 9`). It runs at start and when the switcher opens with an index older than 5 minutes (after the show; opening never scans).
+5. **Launch thread** (`whisk-launch`, short-lived) runs `ShellExecuteExW` on `shell:AppsFolder\<parsing name>` (default verb, never elevation), after the UI thread injected an empty tagged mouse input and called `AllowSetForegroundWindow` so the new app may take the foreground.
 
 All cross-thread messages are defined in `crates/whisk/src/msg.rs` and always go through `PostMessageW` to the router window, never `SendMessage`.
 
@@ -73,15 +75,21 @@ State is explicit everywhere: named enum states and named transitions, never com
 - `switcher`: `Switcher` with `Phase::{Hidden, Pending, Visible, Sticky}`, fed `handle(Command, &[WindowInfo])`, returns `Vec<Effect>`.
   The transition table is in the module docs.
   A quick Alt+Tab tap switches to the previous window even if the UI never became visible.
-- `Effect`: `Show`, `Hide`, `Redraw`, `SetPreview(Option<WindowId>)`, `Activate(WindowId)`, `Close(WindowId)`, `StartShowTimer { delay_ms }`.
-- `view`: `ViewModel { rows, selected: Option<usize>, query, scroll, total }`; `Row { id, title, app_name, app_key, minimized, title_matches, app_matches }` (byte ranges).
+- `Effect`: `Show`, `Hide`, `Redraw`, `SetPreview(Option<WindowId>)`, `Activate(WindowId)`, `Close(WindowId)`, `StartShowTimer { delay_ms }`, `Launch(String)` (an Apps folder parsing name; always after Hide). `Effect` is `Clone`, no longer `Copy`, because `Launch` carries a string.
+  `Switcher::set_apps(Arc<[AppEntry]>)` hands it the installed apps; a session snapshots them at Open.
+- `view`: `ViewModel { rows, selected: Option<usize>, query, scroll, total, window_rows }`; `Row { kind, title, app_name, app_key, title_matches, app_matches }` (byte ranges), where `kind` is `RowKind::Window { id, minimized }` or `RowKind::App { parsing_name }` (a launch row: title empty, `app_key` = `shell:AppsFolder\<parsing name>`, also its icon key).
+  Rows are every matching window first, then (only while the query is not empty and `launch_apps` is on) matching installed apps that have no open window.
 - `search`: `rank(query, &[WindowInfo]) -> Vec<Match>`; case-insensitive, substring above fuzzy, word starts above mid-word, stable on ties.
+  Addition: `rank_apps(query, &[AppEntry]) -> Vec<Match>` scores app names with the same tiers; an empty query returns nothing.
+- `apps`: `AppEntry { name, parsing_name, exe_path }`; `is_running(app, windows)` (parsing name equals a window's app key, an AUMID, or the shortcut's exe path equals it, case-insensitive); `is_launchable` drops uninstallers, documents, links and non-program paths.
+  The index is `AppIndex::{Empty, Scanning { serving, then: AfterScan::{Done, Rescan} }, Ready { apps, scanned_at_ms }}` with the named steps `begin_scan` and `scan_finished`; a search during a rescan uses the previous list.
+  It stores names, parsing names and exe paths only (185 apps on the target laptop); icons for launch rows are requested lazily for the rows on screen and share the icon cache's 64-entry LRU bound.
 - `layout`: `compute(&LayoutInput) -> Layout` from (work area, DPI scale, row count, scroll, preview source size, metrics) to the window, list, search field, row rects, preview area and the aspect-fitted preview; `scroll_to_show` and `aspect_fit` helpers are implemented.
 - `config`: `Config` with defaults; `parse(text) -> (Config, Vec<ConfigWarning>)` never fails.
   `parse_onto(text, last_good)` is what reloads use: a missing key gets its default, a key with a bad value keeps its last good value, so a typo while editing never silently resets a setting.
   `monitor` defaults to `foreground` (the monitor of the active window), as the brief asks.
   `Config::switcher_config()`, `key_filter_config()` and `layout_metrics()` feed the switcher, the hook thread and the layout.
-  Keys: `show_delay_ms`, `theme` (glass/auto/dark/light, default glass), `monitor` (cursor/foreground/primary), `list_width`, `row_height`, `max_rows`, `size_percent` (50 to 200, multiplies the DPI scale so everything grows together), `text_percent` (60 to 160, font sizes only), `animation`, `close_key` (q/delete), `same_app_key` (backtick or `vk:0xNN`).
+  Keys: `show_delay_ms`, `theme` (glass/auto/dark/light, default glass), `monitor` (cursor/foreground/primary), `list_width`, `row_height`, `max_rows`, `size_percent` (50 to 200, multiplies the DPI scale so everything grows together), `text_percent` (60 to 160, font sizes only), `animation`, `close_key` (q/delete), `same_app_key` (backtick or `vk:0xNN`), `launch_apps` (true by default: list installed apps without a window while typing).
   No TOML crate: a flat subset parser lives in core to keep the exe small.
 
 Additions the foundation made beyond the original brief, and why:
@@ -94,8 +102,8 @@ Additions the foundation made beyond the original brief, and why:
 
 | Owner key | Files |
 |---|---|
-| integrator | `crates/whisk/src/main.rs`, `app.rs`, `msg.rs` |
-| core | `crates/whisk-core/src/{keyfilter,switcher,view,search}.rs`, `crates/whisk-core/tests/` |
+| integrator | `crates/whisk/src/main.rs`, `app.rs`, `msg.rs`, `apps.rs` |
+| core | `crates/whisk-core/src/{keyfilter,switcher,view,search,apps}.rs`, `crates/whisk-core/tests/` |
 | input | `hook.rs`, `activate.rs`, `crates/whisk/examples/input_e2e.rs` |
 | winlist | `winlist.rs`, `winevents.rs` |
 | icons | `icons.rs`, `icons/pixels.rs` |
@@ -289,3 +297,21 @@ Every session transition is logged (`session Hidden -> Visible on Open from Keyb
 
 The e2e suite (`tools/e2e/run.sh`) passes all 18 scenarios.
 The idle CPU scenario re-measures if the user presses Alt+Tab during the window (the hook is live on the real desktop), and the handle-cycle scenario warms up with 500 cycles and compares memory after the renderer cool-down, because a warm Direct2D renderer jitters by about 2 MB and the heap reaches its high-water mark once (+0.4 MB) in the first few hundred cycles.
+
+## Launching apps that are not running (2026-12-12)
+
+While the user types, installed apps without an open window are listed after the matching windows; Enter or a click starts the app.
+Rows draw like window rows (app icon, app name on one line) with a quiet "Open" at the right edge in the secondary text colour; they are not dimmed or badged.
+The preview pane of a launch row shows the app's icon and name only.
+The search count ("1 of 7") counts windows only.
+
+Measured on the target laptop with the same 7 windows, the release build before (b3597de) and after, private bytes from `ctl state`:
+
+| What | Before | After |
+|---|---|---|
+| Idle, 6 s after start (scan finished) | 9.78 MB | 10.44 MB |
+| At rest, 11 s after a show and cancel | 10.53 MB | 11.04 MB |
+| Exe size | 833,024 bytes | 875,520 bytes |
+
+The scan itself takes 0.6 to 1.1 s on its thread and briefly raises private bytes to about 13.1 MB (shell DLLs and their heaps); most of it is returned when the thread leaves COM.
+Launching Character Map from a launch row took 97 to 166 ms in `ShellExecuteExW`, and the started app took the foreground.

@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 
 use whisk_core::config::Theme;
 use whisk_core::search;
-use whisk_core::view::{Row, ViewModel};
+use whisk_core::view::{Row, RowKind, ViewModel};
 use whisk_core::{Command, WindowId, WindowInfo};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -105,18 +105,18 @@ impl Demo {
             .map(|m| {
                 let w = &self.windows[m.index];
                 Row {
-                    id: w.id,
+                    kind: RowKind::Window { id: w.id, minimized: w.minimized },
                     title: w.title.clone(),
                     app_name: w.app_name.clone(),
                     app_key: w.app_key.clone(),
-                    minimized: w.minimized,
                     title_matches: m.title_ranges.clone(),
                     app_matches: m.app_ranges.clone(),
                 }
             })
             .collect();
         let selected = if rows.is_empty() { None } else { Some(self.selected.min(rows.len() - 1)) };
-        ViewModel { selected, rows, query: self.query.clone(), scroll: self.scroll, total: self.windows.len() }
+        let window_rows = rows.len();
+        ViewModel { selected, rows, query: self.query.clone(), scroll: self.scroll, total: self.windows.len(), window_rows }
     }
 
     fn visible_rows(&self, view: &ViewModel) -> usize {
@@ -157,7 +157,7 @@ impl Demo {
             self.scroll = layout::scroll_to_show(sel, self.scroll, vis, view.rows.len());
             view.scroll = self.scroll;
         }
-        let target = view.selected.map(|i| view.rows[i].id);
+        let target = view.selected.and_then(|i| view.rows[i].window_id());
         self.ui.set_preview(target);
         self.ui.redraw(&view, &self.icons);
     }
@@ -613,7 +613,7 @@ pub fn run(cli: &crate::Cli) -> ExitCode {
         view.scroll = demo.scroll;
     }
     let pb_before_show = private_bytes();
-    demo.ui.set_preview(view.selected.map(|i| view.rows[i].id));
+    demo.ui.set_preview(view.selected.and_then(|i| view.rows[i].window_id()));
     demo.ui.show(&view, &demo.icons);
     let pb_after_show = private_bytes();
     demo.note("rows", view.rows.len());

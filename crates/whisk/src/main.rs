@@ -5,6 +5,7 @@
 #[allow(dead_code)] // also exposes diagnostics and test entry points
 mod activate;
 mod app;
+mod apps;
 mod bench;
 mod ctl;
 #[allow(dead_code)] // also exposes diagnostics and test entry points

@@ -64,15 +64,26 @@
 //!   hidden window). Indices out of range are ignored.
 //! * **ShowDelayElapsed** outside Pending is a stale timer and is ignored.
 //! * Leaving a session releases the window snapshot.
+//! * **Launch rows**: while the query is not empty and `launch_apps` is on,
+//!   installed apps (from [`Switcher::set_apps`], snapshotted at Open) whose
+//!   name matches and that have no open window are listed after every
+//!   matching window ([`search::rank_apps`], [`apps::is_running`]). An empty
+//!   query lists windows only. Commit or Click on a launch row emits Hide,
+//!   SetPreview(None) and `Launch(parsing name)`; an app row has no window, so
+//!   its preview is `SetPreview(None)`, and CloseSelected and SameAppNext do
+//!   nothing on it.
 
+use std::sync::Arc;
+
+use crate::apps::{self, AppEntry};
 use crate::command::Command;
 use crate::model::{WindowId, WindowInfo};
 use crate::layout;
 use crate::search::{self, Match};
-use crate::view::{Row, ViewModel};
+use crate::view::{Row, RowKind, ViewModel};
 
 /// Side effects for the app to execute, in order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     /// Position (layout) and show the switcher window, topmost, with focus.
     Show,
@@ -88,6 +99,9 @@ pub enum Effect {
     Close(WindowId),
     /// Arm a one-shot timer; when it fires feed [`Command::ShowDelayElapsed`].
     StartShowTimer { delay_ms: u32 },
+    /// Start the installed app with this Apps folder parsing name (the shell
+    /// item `shell:AppsFolder\<parsing name>`). Always after Hide.
+    Launch(String),
 }
 
 /// Named states of the switcher.
@@ -114,6 +128,8 @@ impl Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SwitcherConfig {
     pub show_delay_ms: u32,
+    /// List matching installed apps without a window after the windows while typing.
+    pub launch_apps: bool,
 }
 
 /// UI-thread switcher state.
@@ -138,6 +154,18 @@ pub struct Switcher {
     foreground_first: bool,
     /// The foreground window at Open, when it is listed (row 0 then).
     origin: Option<WindowId>,
+    /// Installed apps, latest index (see [`Switcher::set_apps`]).
+    apps: Arc<[AppEntry]>,
+    /// `apps` as it was at Open; launch rows index into it.
+    session_apps: Arc<[AppEntry]>,
+    /// Launch rows over `session_apps`, in display order, after `matches`.
+    app_matches: Vec<Match>,
+}
+
+/// One row of the current filter result.
+enum Entry<'a> {
+    Window(&'a WindowInfo, &'a Match),
+    App(&'a AppEntry, &'a Match),
 }
 
 impl Switcher {
@@ -154,7 +182,16 @@ impl Switcher {
             previewed: None,
             foreground_first: true,
             origin: None,
+            apps: Arc::from(Vec::new()),
+            session_apps: Arc::from(Vec::new()),
+            app_matches: Vec::new(),
         }
+    }
+
+    /// Replace the installed-app list. Takes effect at the next Open (an open
+    /// session keeps its snapshot, so row indices stay valid).
+    pub fn set_apps(&mut self, apps: Arc<[AppEntry]>) {
+        self.apps = apps;
     }
 
     /// Tell the switcher whether row 0 of the list the next Open receives is
@@ -177,10 +214,12 @@ impl Switcher {
         self.config = config;
     }
 
-    /// Currently selected window.
+    /// Currently selected window (`None` for an app row or no selection).
     pub fn selected_id(&self) -> Option<WindowId> {
-        let m = self.matches.get(self.selected?)?;
-        Some(self.windows.get(m.index)?.id)
+        match self.entry(self.selected?)? {
+            Entry::Window(w, _) => Some(w.id),
+            Entry::App(..) => None,
+        }
     }
 
     /// Current filter text.
@@ -231,12 +270,12 @@ impl Switcher {
             }
             (Phase::Pending, Command::Hover(_) | Command::Click(_)) => {}
             (Phase::Visible | Phase::Sticky, Command::Hover(n)) => {
-                if n < self.matches.len() {
+                if n < self.row_count() {
                     self.select(Some(n), &mut fx);
                 }
             }
             (Phase::Visible | Phase::Sticky, Command::Click(n)) => {
-                if n < self.matches.len() {
+                if n < self.row_count() {
                     self.select(Some(n), &mut fx);
                     fx.clear(); // the session ends right away; no intermediate preview/redraw
                     self.commit(windows, &mut fx);
@@ -249,28 +288,52 @@ impl Switcher {
 
     /// What to draw now.
     pub fn view(&self) -> ViewModel {
-        let rows = self
-            .matches
-            .iter()
-            .filter_map(|m| {
-                let w = self.windows.get(m.index)?;
-                Some(Row {
-                    id: w.id,
-                    title: w.title.clone(),
-                    app_name: w.app_name.clone(),
-                    app_key: w.app_key.clone(),
-                    minimized: w.minimized,
-                    title_matches: m.title_ranges.clone(),
-                    app_matches: m.app_ranges.clone(),
+        let rows: Vec<Row> = (0..self.row_count())
+            .filter_map(|i| {
+                Some(match self.entry(i)? {
+                    Entry::Window(w, m) => Row {
+                        kind: RowKind::Window { id: w.id, minimized: w.minimized },
+                        title: w.title.clone(),
+                        app_name: w.app_name.clone(),
+                        app_key: w.app_key.clone(),
+                        title_matches: m.title_ranges.clone(),
+                        app_matches: m.app_ranges.clone(),
+                    },
+                    Entry::App(a, m) => Row {
+                        kind: RowKind::App { parsing_name: a.parsing_name.clone() },
+                        title: String::new(),
+                        app_name: a.name.clone(),
+                        app_key: a.shell_path(),
+                        title_matches: Vec::new(),
+                        app_matches: m.app_ranges.clone(),
+                    },
                 })
             })
             .collect();
-        ViewModel { rows, selected: self.selected, query: self.query.clone(), scroll: self.scroll, total: self.windows.len() }
+        ViewModel {
+            rows,
+            selected: self.selected,
+            query: self.query.clone(),
+            scroll: self.scroll,
+            total: self.windows.len(),
+            window_rows: self.matches.len(),
+        }
     }
 
-    /// Number of rows in the current view (after filtering).
+    /// Number of rows in the current view (after filtering): windows, then apps.
     pub fn row_count(&self) -> usize {
-        self.matches.len()
+        self.matches.len() + self.app_matches.len()
+    }
+
+    /// Row `i` of the filter result.
+    fn entry(&self, i: usize) -> Option<Entry<'_>> {
+        match self.matches.get(i) {
+            Some(m) => Some(Entry::Window(self.windows.get(m.index)?, m)),
+            None => {
+                let m = self.app_matches.get(i - self.matches.len())?;
+                Some(Entry::App(self.session_apps.get(m.index)?, m))
+            }
+        }
     }
 
     // ---- named transitions -------------------------------------------------
@@ -280,7 +343,9 @@ impl Switcher {
         self.windows.clear();
         self.windows.extend_from_slice(windows);
         self.query.clear();
+        self.session_apps = if self.config.launch_apps { Arc::clone(&self.apps) } else { Arc::from(Vec::new()) };
         self.matches = search::rank("", &self.windows);
+        self.app_matches.clear();
         self.scroll = 0;
         self.previewed = None;
         self.origin = if self.foreground_first { self.windows.first().map(|w| w.id) } else { None };
@@ -298,7 +363,7 @@ impl Switcher {
 
     /// Selection Open makes over the unfiltered list.
     fn default_selection(&self, reverse: bool) -> Option<usize> {
-        let n = self.matches.len();
+        let n = self.row_count();
         match n {
             0 => None,
             1 => Some(0),
@@ -316,12 +381,17 @@ impl Switcher {
         fx.push(Effect::Show);
     }
 
-    /// Pending/Visible -> Hidden, activating the selection if it still exists.
+    /// Pending/Visible -> Hidden, activating the selected window if it still
+    /// exists, or starting the selected app.
     fn commit(&mut self, windows: &[WindowInfo], fx: &mut Vec<Effect>) {
-        let target = self.selected_id().filter(|id| windows.iter().any(|w| w.id == *id));
+        let target = match self.selected.and_then(|i| self.entry(i)) {
+            Some(Entry::Window(w, _)) => windows.iter().any(|x| x.id == w.id).then_some(Effect::Activate(w.id)),
+            Some(Entry::App(a, _)) => Some(Effect::Launch(a.parsing_name.clone())),
+            None => None,
+        };
         self.close_session(fx);
-        if let Some(id) = target {
-            fx.push(Effect::Activate(id));
+        if let Some(effect) = target {
+            fx.push(effect);
         }
     }
 
@@ -334,6 +404,8 @@ impl Switcher {
         self.phase = Phase::Hidden;
         self.windows.clear();
         self.matches.clear();
+        self.app_matches.clear();
+        self.session_apps = Arc::from(Vec::new());
         self.selected = None;
         self.query.clear();
         self.scroll = 0;
@@ -342,7 +414,7 @@ impl Switcher {
     }
 
     fn step(&mut self, step: Step, fx: &mut Vec<Effect>) {
-        let n = self.matches.len();
+        let n = self.row_count();
         if n == 0 {
             return;
         }
@@ -360,7 +432,7 @@ impl Switcher {
 
     fn same_app_next(&mut self, fx: &mut Vec<Effect>) {
         let n = self.matches.len();
-        let Some(cur) = self.selected else { return };
+        let Some(cur) = self.selected.filter(|&c| c < n) else { return }; // not on an app row
         let Some(key) = self.windows.get(self.matches[cur].index).map(|w| w.app_key.as_str()) else { return };
         let found = (1..n).map(|k| (cur + k) % n).find(|&i| self.windows[self.matches[i].index].app_key == key);
         if let Some(i) = found {
@@ -370,7 +442,7 @@ impl Switcher {
 
     /// Rows one PageUp/PageDown moves: the visible rows minus one, at least 1.
     fn page(&self) -> usize {
-        self.visible_rows.min(self.matches.len()).saturating_sub(1).max(1)
+        self.visible_rows.min(self.row_count()).saturating_sub(1).max(1)
     }
 
     fn type_char(&mut self, c: char, fx: &mut Vec<Effect>) {
@@ -383,7 +455,10 @@ impl Switcher {
     /// Row 0 of a filtered list, or row 1 when row 0 is the window the user is
     /// already in and row 1 scores the same.
     fn best_match(&self) -> Option<usize> {
-        let first = self.matches.first()?;
+        if self.row_count() == 0 {
+            return None;
+        }
+        let Some(first) = self.matches.first() else { return Some(0) };
         let first_is_origin = self.origin.is_some() && self.windows.get(first.index).map(|w| w.id) == self.origin;
         match self.matches.get(1) {
             Some(second) if first_is_origin && second.score == first.score => Some(1),
@@ -400,7 +475,7 @@ impl Switcher {
         let sel = if self.query.is_empty() {
             self.default_selection(false)
         } else {
-            keep.and_then(|id| self.position_of(id)).or(if self.matches.is_empty() { None } else { Some(0) })
+            keep.and_then(|id| self.position_of(id)).or(if self.row_count() == 0 { None } else { Some(0) })
         };
         self.filter_changed(sel, fx);
     }
@@ -437,7 +512,7 @@ impl Switcher {
         }
         self.windows = merged;
         self.rerank();
-        let n = self.matches.len();
+        let n = self.row_count();
         self.selected = match old_sel_id.and_then(|id| self.position_of(id)) {
             Some(i) => Some(i),
             None if n == 0 => None,
@@ -453,6 +528,10 @@ impl Switcher {
 
     fn rerank(&mut self) {
         self.matches = search::rank(&self.query, &self.windows);
+        let windows = &self.windows;
+        let apps = &self.session_apps;
+        self.app_matches = search::rank_apps(&self.query, apps);
+        self.app_matches.retain(|m| !apps::is_running(&apps[m.index], windows));
     }
 
     fn position_of(&self, id: WindowId) -> Option<usize> {
@@ -481,7 +560,7 @@ impl Switcher {
     }
 
     fn fix_scroll(&mut self) {
-        let n = self.matches.len();
+        let n = self.row_count();
         self.scroll = match self.selected {
             Some(sel) => layout::scroll_to_show(sel, self.scroll, self.visible_rows, n),
             None => 0,
@@ -527,7 +606,7 @@ mod tests {
         ]
     }
     fn sw(delay: u32) -> Switcher {
-        Switcher::new(SwitcherConfig { show_delay_ms: delay })
+        Switcher::new(SwitcherConfig { show_delay_ms: delay, launch_apps: true })
     }
     fn id(n: u64) -> Option<WindowId> {
         Some(WindowId(n))
@@ -658,8 +737,8 @@ mod tests {
         assert_eq!(v.query, "co");
         assert_eq!(v.total, 5);
         // "Code" app windows rank first (prefix of app name), MRU order kept between them.
-        assert_eq!(v.rows[0].id, WindowId(10));
-        assert_eq!(v.rows[1].id, WindowId(13));
+        assert_eq!(v.rows[0].window_id(), id(10));
+        assert_eq!(v.rows[1].window_id(), id(13));
         assert!(!v.rows[0].app_matches.is_empty());
         // Row 0 is the window the user is in and row 1 ties with it: row 1 is selected.
         assert_eq!(v.selected, Some(1));
@@ -748,7 +827,7 @@ mod tests {
         ws2[3].title = "notes.txt *".into();
         let fx = s.handle(Command::WindowsChanged, &ws2);
         assert_eq!(fx, vec![Redraw]);
-        let ids: Vec<u64> = s.view().rows.iter().map(|r| r.id.0).collect();
+        let ids: Vec<u64> = s.view().rows.iter().map(|r| r.window_id().unwrap().0).collect();
         assert_eq!(ids, vec![10, 11, 12, 13, 14, 99]);
         assert_eq!(s.view().rows[2].title, "notes.txt *");
         assert_eq!(s.selected_id(), id(11));
@@ -890,5 +969,136 @@ mod tests {
             s.handle(Command::PageUp, &ws);
         }
         assert_eq!(s.view().selected, Some(0));
+    }
+
+    fn apps() -> Arc<[AppEntry]> {
+        let a = |name: &str, parsing: &str, exe: Option<&str>| AppEntry { name: name.into(), parsing_name: parsing.into(), exe_path: exe.map(Into::into) };
+        Arc::from(vec![
+            a("Character Map", "{GUID}\\charmap.exe", Some("c:\\windows\\system32\\charmap.exe")),
+            a("Code", "Microsoft.VisualStudioCode", None),
+            a("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", None),
+            a("Outlook Classic", "outlook-classic", None),
+        ])
+    }
+    fn with_keys(mut ws: Vec<WindowInfo>) -> Vec<WindowInfo> {
+        // Real app keys: the Code windows carry their AUMID, Notepad its package AUMID.
+        for w in &mut ws {
+            w.app_key = match w.app_name.as_str() {
+                "Code" => "Microsoft.VisualStudioCode".into(),
+                "Notepad" => "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into(),
+                _ => w.app_key.clone(),
+            };
+        }
+        ws
+    }
+
+    #[test]
+    fn launch_rows_come_after_windows_and_skip_running_apps() {
+        let ws = with_keys(list());
+        let mut s = sw(0);
+        s.set_apps(apps());
+        s.handle(Command::OpenSticky { reverse: false }, &ws);
+        // Empty query: windows only.
+        assert_eq!(s.view().rows.len(), 5);
+        assert!(s.view().rows.iter().all(|r| !r.is_app()));
+        // "o" matches windows (Code, Outlook, Notepad...) and apps; Code and
+        // Notepad are running, so only the apps without a window are listed.
+        s.handle(Command::Char('o'), &ws);
+        let v = s.view();
+        let first_app = v.rows.iter().position(Row::is_app).expect("an app row");
+        assert_eq!(first_app, v.window_rows);
+        assert!(v.rows[..first_app].iter().all(|r| !r.is_app()));
+        assert!(v.rows[first_app..].iter().all(Row::is_app));
+        let names: Vec<&str> = v.rows[first_app..].iter().map(|r| r.app_name.as_str()).collect();
+        assert_eq!(names, vec!["Outlook Classic"]);
+        // Backspace to empty: the app rows go away again.
+        s.handle(Command::Backspace, &ws);
+        assert!(s.view().rows.iter().all(|r| !r.is_app()));
+        assert_eq!(s.view().rows.len(), 5);
+    }
+
+    #[test]
+    fn app_only_match_is_selected_and_commit_launches() {
+        let ws = with_keys(list());
+        let mut s = sw(0);
+        s.set_apps(apps());
+        s.handle(Command::OpenSticky { reverse: false }, &ws);
+        let mut fx = Vec::new();
+        for c in "chara".chars() {
+            fx = s.handle(Command::Char(c), &ws);
+        }
+        let v = s.view();
+        assert_eq!(v.window_rows, 0);
+        assert_eq!(v.rows.len(), 1);
+        assert_eq!(v.rows[0].kind, RowKind::App { parsing_name: "{GUID}\\charmap.exe".into() });
+        assert_eq!(v.rows[0].app_key, "shell:AppsFolder\\{GUID}\\charmap.exe");
+        assert_eq!(v.rows[0].app_matches, vec![0..5]);
+        assert_eq!(v.selected, Some(0));
+        // The app row has no window to preview.
+        assert_eq!(s.selected_id(), None);
+        assert!(fx.contains(&SetPreview(None)) || fx == vec![Redraw]);
+        // Close and same-app do nothing on an app row.
+        assert_eq!(s.handle(Command::CloseSelected, &ws), vec![]);
+        assert_eq!(s.handle(Command::SameAppNext, &ws), vec![]);
+        assert_eq!(
+            s.handle(Command::Commit, &ws),
+            vec![Hide, SetPreview(None), Launch("{GUID}\\charmap.exe".into())]
+        );
+        assert_eq!(s.phase(), Phase::Hidden);
+    }
+
+    #[test]
+    fn running_app_by_exe_path_is_not_offered_and_click_launches() {
+        let mut ws = with_keys(list());
+        ws.push(w(20, "Character Map", "Character Map"));
+        ws[5].app_key = "c:\\windows\\system32\\charmap.exe".into();
+        let mut s = sw(0);
+        s.set_apps(apps());
+        s.handle(Command::OpenSticky { reverse: false }, &ws);
+        for c in "char".chars() {
+            s.handle(Command::Char(c), &ws);
+        }
+        let v = s.view();
+        assert_eq!(v.rows.len(), 1);
+        assert_eq!(v.rows[0].window_id(), id(20));
+        // Without that window the app is offered; a click on it launches.
+        let ws = with_keys(list());
+        s.handle(Command::Cancel, &ws);
+        s.handle(Command::OpenSticky { reverse: false }, &ws);
+        s.handle(Command::Char('o'), &ws);
+        let n = s.view().window_rows;
+        assert_eq!(s.handle(Command::Click(n), &ws), vec![Hide, SetPreview(None), Launch("outlook-classic".into())]);
+    }
+
+    #[test]
+    fn launch_apps_off_lists_windows_only() {
+        let ws = with_keys(list());
+        let mut s = Switcher::new(SwitcherConfig { show_delay_ms: 0, launch_apps: false });
+        s.set_apps(apps());
+        s.handle(Command::OpenSticky { reverse: false }, &ws);
+        for c in "chara".chars() {
+            s.handle(Command::Char(c), &ws);
+        }
+        assert!(s.view().rows.is_empty());
+        assert_eq!(s.handle(Command::Commit, &ws), vec![Hide, SetPreview(None)]);
+    }
+
+    #[test]
+    fn new_app_list_waits_for_the_next_open_and_navigation_spans_both_kinds() {
+        let ws = with_keys(list());
+        let mut s = sw(0);
+        s.handle(Command::OpenSticky { reverse: false }, &ws);
+        s.set_apps(apps());
+        s.handle(Command::Char('o'), &ws);
+        assert!(s.view().rows.iter().all(|r| !r.is_app()), "the open session keeps its snapshot");
+        s.handle(Command::Cancel, &ws);
+        s.handle(Command::OpenSticky { reverse: false }, &ws);
+        s.handle(Command::Char('o'), &ws);
+        let n = s.row_count();
+        s.handle(Command::Last, &ws);
+        assert!(s.view().rows[n - 1].is_app());
+        assert_eq!(s.selected_id(), None);
+        // Next wraps from the last (app) row to the first window.
+        assert_eq!(s.handle(Command::Next, &ws), vec![SetPreview(s.view().rows[0].window_id()), Redraw]);
     }
 }

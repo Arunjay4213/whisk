@@ -372,6 +372,11 @@ impl IconCache {
         self.entries.retain(|k, _| live.contains(k.as_str()));
     }
 
+    /// Every cached app key.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+
     /// Source of a ready icon (diagnostics).
     pub fn source(&self, app_key: &str) -> Option<IconSource> {
         match &self.entries.get(app_key)?.state {
@@ -552,6 +557,12 @@ fn extract(ctx: &mut Extractor, app_key: &str, hwnd: usize, pid: u32, small: u32
 
 fn find_icon(ctx: &mut Extractor, app_key: &str, hwnd: usize, pid: u32, small: u32, large: u32) -> Option<Extracted> {
     let hwnd = HWND(hwnd as *mut _);
+    // 0. An installed app without a window (a launch row): its key is the shell
+    //    item itself, `shell:AppsFolder\<parsing name>`.
+    if whisk_core::apps::is_app_key(app_key) {
+        let (s, l) = (shell_image(ctx, app_key, small)?, shell_image(ctx, app_key, large)?);
+        return Some(Extracted { small: s, large: l, source: IconSource::Package });
+    }
     // 1. Packaged app: the shell renders its logo at the exact size and theme.
     if let Some(aumid) = resolve_aumid(app_key, hwnd, pid) {
         let path = format!("shell:AppsFolder\\{aumid}");

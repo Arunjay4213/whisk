@@ -4,19 +4,44 @@ use std::ops::Range;
 
 use crate::model::WindowId;
 
+/// What a row stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowKind {
+    /// An open window: Enter switches to it.
+    Window { id: WindowId, minimized: bool },
+    /// An installed app with no open window (listed only while typing): Enter
+    /// starts it. `parsing_name` is its Apps folder parsing name.
+    App { parsing_name: String },
+}
+
 /// One visible list row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
-    pub id: WindowId,
+    pub kind: RowKind,
+    /// Window title; empty for an app row (it shows the app name on one line).
     pub title: String,
     pub app_name: String,
-    /// Used as the icon cache key.
+    /// Used as the icon cache key (for an app row: `shell:AppsFolder\<parsing name>`).
     pub app_key: String,
-    pub minimized: bool,
     /// Byte ranges of `title` matched by the filter query (for highlighting). Sorted, disjoint.
     pub title_matches: Vec<Range<usize>>,
     /// Byte ranges of `app_name` matched by the filter query. Sorted, disjoint.
     pub app_matches: Vec<Range<usize>>,
+}
+
+impl Row {
+    /// The window this row stands for, if it is a window row.
+    pub fn window_id(&self) -> Option<WindowId> {
+        match self.kind {
+            RowKind::Window { id, .. } => Some(id),
+            RowKind::App { .. } => None,
+        }
+    }
+
+    /// True for a launch row (an app with no open window).
+    pub fn is_app(&self) -> bool {
+        matches!(self.kind, RowKind::App { .. })
+    }
 }
 
 /// Snapshot of everything the switcher window shows.
@@ -33,6 +58,8 @@ pub struct ViewModel {
     pub scroll: usize,
     /// Number of windows before filtering (for a "3 of 17" hint).
     pub total: usize,
+    /// How many of `rows` are windows; the rest (after them) are app rows.
+    pub window_rows: usize,
 }
 
 /// How a row's two text lines read, decided from its title and app name.

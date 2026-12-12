@@ -37,6 +37,10 @@ pub const WM_WHISK_QUIT: u32 = WM_APP + 7;
 /// hung-UI fallback) and checked for staleness.
 pub const WM_WHISK_HOOK_COMMAND: u32 = WM_APP + 8;
 
+/// From the installed-app scan thread (`apps.rs`): a scan finished and its
+/// result is waiting in the app channel. `wParam` = `lParam` = 0.
+pub const WM_WHISK_APPS_READY: u32 = WM_APP + 9;
+
 /// From the shell window (tray, config watcher, second start): a
 /// `shell::ShellEvent`. `wParam` = the event as usize. Defined in `shell`.
 pub use crate::shell::WM_WHISK_SHELL;

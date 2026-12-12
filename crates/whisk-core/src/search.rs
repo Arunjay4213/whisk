@@ -22,9 +22,14 @@
 //! * Matching folds case per character (`char::to_lowercase` when it yields a
 //!   single char), so byte ranges always fall on char boundaries of the
 //!   original text, including for non-ASCII titles.
+//!
+//! [`rank_apps`] (an addition; `rank` is unchanged) applies the same scoring to
+//! installed apps by name only. An empty query lists no apps: launch rows only
+//! appear while the user types.
 
 use std::ops::Range;
 
+use crate::apps::AppEntry;
 use crate::model::WindowInfo;
 
 /// One window that matched the query.
@@ -57,6 +62,35 @@ pub fn rank(query: &str, windows: &[WindowInfo]) -> Vec<Match> {
         .filter_map(|(index, w)| match_window(&tokens, index, w))
         .collect();
     // Stable sort: equal scores keep MRU order.
+    out.sort_by_key(|m| std::cmp::Reverse(m.score));
+    out
+}
+
+/// Filters and ranks installed apps by `query`, matching the name only.
+///
+/// An empty (or all-whitespace) query returns nothing. Every token must match
+/// the name. The result's `app_ranges` are byte ranges in `name`;
+/// `title_ranges` is always empty. Stable: equal scores keep input order.
+pub fn rank_apps(query: &str, apps: &[AppEntry]) -> Vec<Match> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+    let tokens: Vec<Vec<char>> = query.split_whitespace().map(|t| t.chars().map(fold).collect()).collect();
+    let mut out: Vec<Match> = apps
+        .iter()
+        .enumerate()
+        .filter_map(|(index, a)| {
+            let name = Field::new(&a.name);
+            let mut score: u32 = 0;
+            let mut ranges = Vec::new();
+            for t in &tokens {
+                let hit = name.best(t)?;
+                score = score.saturating_add(hit.score);
+                ranges.extend(hit.ranges);
+            }
+            Some(Match { index, score, title_ranges: Vec::new(), app_ranges: merge(ranges) })
+        })
+        .collect();
     out.sort_by_key(|m| std::cmp::Reverse(m.score));
     out
 }
@@ -351,6 +385,29 @@ mod tests {
     fn exact_match_beats_longer_prefix() {
         let ws = [w(1, "Terminal Preview", "a"), w(2, "Terminal", "b")];
         assert_eq!(order("terminal", &ws), vec![2, 1]);
+    }
+
+    fn app(name: &str) -> AppEntry {
+        AppEntry { name: name.into(), parsing_name: name.to_lowercase(), exe_path: None }
+    }
+
+    #[test]
+    fn rank_apps_uses_name_tiers_and_empty_query_lists_nothing() {
+        let apps = [app("Paint"), app("Character Map"), app("Microsoft Teams"), app("Snipping Tool")];
+        assert!(rank_apps("", &apps).is_empty());
+        assert!(rank_apps("   ", &apps).is_empty());
+        let r = rank_apps("map", &apps);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].index, 1);
+        assert_eq!(r[0].app_ranges, vec![10..13]);
+        assert!(r[0].title_ranges.is_empty());
+        // Prefix above word start above fuzzy.
+        let apps = [app("Xx tea m"), app("Microsoft Teams"), app("Team Viewer")];
+        let order: Vec<usize> = rank_apps("team", &apps).iter().map(|m| m.index).collect();
+        assert_eq!(order, vec![2, 1, 0]);
+        // Every token must match the name.
+        assert_eq!(rank_apps("char map", &[app("Character Map")]).len(), 1);
+        assert!(rank_apps("char zzz", &[app("Character Map")]).is_empty());
     }
 
     #[test]

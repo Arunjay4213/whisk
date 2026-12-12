@@ -238,7 +238,7 @@ fn try_strategy(hwnd: HWND, strategy: Strategy) -> bool {
     }
 }
 
-fn inject_empty_mouse() {
+pub(crate) fn inject_empty_mouse() {
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 { mi: MOUSEINPUT { dwExtraInfo: OWN_INJECTION_TAG, ..Default::default() } },

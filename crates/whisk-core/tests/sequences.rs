@@ -116,7 +116,7 @@ impl Sim {
         Sim {
             rng,
             filter: KeyFilter::new(config),
-            switcher: Switcher::new(SwitcherConfig { show_delay_ms: delay }),
+            switcher: Switcher::new(SwitcherConfig { show_delay_ms: delay, launch_apps: true }),
             next_id: n + 1,
             windows,
             held: Vec::new(),
@@ -227,7 +227,7 @@ impl Sim {
         let fx = self.switcher.handle(c, &self.windows);
         self.trace.push(format!("  ui {c:?} {before:?}->{:?} fx={fx:?}", self.switcher.phase()));
         for e in &fx {
-            match *e {
+            match e.clone() {
                 Effect::Show => {
                     self.check(!self.shown, "Show while shown");
                     self.shown = true;
@@ -247,6 +247,7 @@ impl Sim {
                 }
                 Effect::Redraw => self.check(self.shown, "Redraw while hidden"),
                 Effect::StartShowTimer { .. } => self.check(before == Phase::Hidden, "timer armed outside Open"),
+                Effect::Launch(_) => self.check(!self.shown, "Launch before Hide"),
             }
         }
         let phase = self.switcher.phase();
@@ -459,7 +460,7 @@ fn random_sticky_sessions() {
     for seed in 0..2000u64 {
         let mut r = Rng::new(seed);
         let mut f = KeyFilter::new(KeyFilterConfig::default());
-        let mut sw = Switcher::new(SwitcherConfig { show_delay_ms: 150 });
+        let mut sw = Switcher::new(SwitcherConfig { show_delay_ms: 150, launch_apps: true });
         let ws: Vec<_> = (0..(r.below(8) as u64)).map(|i| window(i + 1, i % 5)).collect();
         let k = |f: &mut KeyFilter, vk, d| f.on_key(KeyEvent { vk, direction: d, source: KeySource::Physical });
         let ctrl = r.pick(&[vk::LCONTROL, vk::RCONTROL]);

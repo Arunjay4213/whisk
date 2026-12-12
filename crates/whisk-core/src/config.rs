@@ -73,6 +73,9 @@ pub struct Config {
     pub animation: bool,
     pub close_key: CloseKey,
     pub same_app_key: SameAppKey,
+    /// While typing, also list installed apps that have no open window, after
+    /// the matching windows; Enter or a click starts the app.
+    pub launch_apps: bool,
 }
 
 impl Default for Config {
@@ -89,6 +92,7 @@ impl Default for Config {
             animation: true,
             close_key: CloseKey::Q,
             same_app_key: SameAppKey::Backtick,
+            launch_apps: true,
         }
     }
 }
@@ -157,7 +161,7 @@ pub fn parse_onto(text: &str, last_good: &Config) -> (Config, Vec<ConfigWarning>
 }
 
 /// Every accepted key, in file order.
-pub const KEYS: [&str; 11] = [
+pub const KEYS: [&str; 12] = [
     "show_delay_ms",
     "theme",
     "monitor",
@@ -169,6 +173,7 @@ pub const KEYS: [&str; 11] = [
     "animation",
     "close_key",
     "same_app_key",
+    "launch_apps",
 ];
 
 /// Inclusive ranges for the numeric settings.
@@ -305,6 +310,7 @@ fn apply(cfg: &mut Config, key: &str, value: &str) -> Result<(), String> {
         "animation" => cfg.animation = boolean(value)?,
         "close_key" => cfg.close_key = choice(value, &[("q", CloseKey::Q), ("delete", CloseKey::DeleteOnly)])?,
         "same_app_key" => cfg.same_app_key = same_app(value)?,
+        "launch_apps" => cfg.launch_apps = boolean(value)?,
         _ => unreachable!("apply is only called with keys from KEYS"),
     }
     Ok(())
@@ -323,6 +329,7 @@ fn copy_field(cfg: &mut Config, from: &Config, key: &str) {
         "animation" => cfg.animation = from.animation,
         "close_key" => cfg.close_key = from.close_key,
         "same_app_key" => cfg.same_app_key = from.same_app_key,
+        "launch_apps" => cfg.launch_apps = from.launch_apps,
         _ => unreachable!("copy_field is only called with keys from KEYS"),
     }
 }
@@ -359,6 +366,7 @@ pub fn describe_field(cfg: &Config, key: &str) -> String {
             SameAppKey::Backtick => "\"backtick\"".into(),
             SameAppKey::Vk(v) => format!("\"vk:0x{v:02X}\""),
         },
+        "launch_apps" => cfg.launch_apps.to_string(),
         _ => String::from("?"),
     }
 }
@@ -420,6 +428,10 @@ const DEFAULT_FILE: &str = r##"# Whisk configuration
 # "backtick" is the key above Tab on a US keyboard. For other layouts give a
 # Windows virtual-key code, for example "vk:0xDC".
 # same_app_key = "backtick"
+
+# While you type, also list installed apps that are not running, after the
+# matching windows. Enter or a click starts the app. true or false.
+# launch_apps = true
 "##;
 
 impl Config {
@@ -452,7 +464,7 @@ impl Config {
     }
 
     pub fn switcher_config(&self) -> SwitcherConfig {
-        SwitcherConfig { show_delay_ms: self.show_delay_ms }
+        SwitcherConfig { show_delay_ms: self.show_delay_ms, launch_apps: self.launch_apps }
     }
 }
 
@@ -511,6 +523,7 @@ mod tests {
                 animation: false,
                 close_key: CloseKey::DeleteOnly,
                 same_app_key: SameAppKey::Vk(0xDC),
+            launch_apps: true,
             }
         );
     }
@@ -607,6 +620,7 @@ mod tests {
             animation: false,
             close_key: CloseKey::DeleteOnly,
             same_app_key: SameAppKey::Vk(0xDC),
+            launch_apps: true,
         };
         let text: String = KEYS.iter().map(|k| format!("{k} = {}\n", describe_field(&cfg, k))).collect();
         assert_eq!(parse(&text), (cfg, vec![]));
